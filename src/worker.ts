@@ -1,0 +1,903 @@
+import { execFile } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+import {
+  secretKey,
+  sortVpsList,
+  validateVpsInput,
+  type ApplyImportResult,
+  type AuthMethod,
+  type ImportMergeMode,
+  type ImportPreviewResult,
+  type SaveSnippetInput,
+  type SaveVpsInput,
+  type SnippetSummary,
+  type SshBinaryStatus,
+  type StoredSnippet,
+  type StoredVpsHost,
+  type TerminalOption,
+  type VpsHostSummary,
+  type VpsSnapshot,
+  type WorkspaceOption
+} from './protocol'
+import { hasDangerousCommand, validateSnippetInput, writeOsClipboard } from './snippets'
+import {
+  buildSshLaunchCommand,
+  createAskpassScript,
+  createOneTimeAskpassServer,
+  createTempPrivateKeyFile,
+  detectSshBinary,
+  type AskpassServerHandle,
+  type TempFileHandle
+} from './ssh'
+import { applyImportMerge, parseAndPreviewImport } from './transfer'
+
+const STORAGE_HOSTS_KEY = 'vps.hosts.v1'
+const STORAGE_SNIPPETS_KEY = 'vps.snippets.v1'
+const STORAGE_WORKSPACE_ID_KEY = 'vps.selectedWorkspaceId.v1'
+
+export type WorkerDeps = {
+  detectSshBinary?: () => SshBinaryStatus
+  pickFile?: (kind: 'key' | 'json') => Promise<string | null>
+  readFileText?: (filePath: string) => string
+  writeClipboard?: (text: string) => void
+  askpassFactory?: (secretValue: string, ttlMs?: number) => Promise<AskpassServerHandle>
+  askpassScriptFactory?: (
+    port: number,
+    token: string,
+    platform?: NodeJS.Platform,
+    ttlMs?: number
+  ) => TempFileHandle
+  tempKeyFactory?: (
+    rawKeyText: string,
+    platform?: NodeJS.Platform,
+    ttlMs?: number
+  ) => TempFileHandle
+  existsSync?: (path: string) => boolean
+  now?: () => number
+  platform?: NodeJS.Platform
+}
+
+type DisposableHandle = { dispose: () => void | Promise<void> }
+
+function hostError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code })
+}
+
+function createId(prefix: 'vps' | 'snp'): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+}
+
+function pickSystemFile(
+  kind: 'key' | 'json',
+  platform: NodeJS.Platform = process.platform
+): Promise<string | null> {
+  if (platform === 'win32') {
+    const title =
+      kind === 'key' ? 'Chọn tệp SSH Private Key' : 'Chọn tệp cấu hình VPS Manager (.json)'
+    const filter =
+      kind === 'key'
+        ? 'SSH Key files (*.pem;*.key;*.ppk;id_*)|*.pem;*.key;*.ppk;id_*|All files (*.*)|*.*'
+        : 'JSON files (*.json)|*.json|All files (*.*)|*.*'
+    const script = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      'Add-Type -AssemblyName System.Windows.Forms',
+      'Add-Type -AssemblyName System.Drawing',
+      '$owner = New-Object System.Windows.Forms.Form',
+      '$owner.TopMost = $true',
+      '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual',
+      '$owner.Location = New-Object System.Drawing.Point(-32000, -32000)',
+      '$owner.Size = New-Object System.Drawing.Size(1, 1)',
+      '$owner.Show()',
+      '$owner.Hide()',
+      '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
+      `$dlg.Title = '${title}'`,
+      `$dlg.Filter = '${filter}'`,
+      'if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dlg.FileName) }',
+      '$dlg.Dispose()',
+      '$owner.Dispose()'
+    ].join('\n')
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    return new Promise((resolve, reject) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', encoded],
+        { timeout: 120_000, windowsHide: true, encoding: 'utf8' },
+        (err, stdout) => {
+          if (err) {
+            reject(new Error(`Không mở được hộp thoại chọn tệp: ${err.message}`))
+            return
+          }
+          const picked = stdout.trim()
+          resolve(picked.length > 0 ? picked : null)
+        }
+      )
+    })
+  }
+
+  if (platform === 'darwin') {
+    const prompt =
+      kind === 'key' ? 'Chọn tệp SSH Private Key' : 'Chọn tệp cấu hình JSON'
+    const script = `POSIX path of (choose file with prompt "${prompt}")`
+    return new Promise((resolve) => {
+      execFile('osascript', ['-e', script], { timeout: 120_000, encoding: 'utf8' }, (err, stdout) => {
+        if (err) {
+          resolve(null)
+          return
+        }
+        const picked = stdout.trim()
+        resolve(picked.length > 0 ? picked : null)
+      })
+    })
+  }
+
+  const filterArg =
+    kind === 'key'
+      ? '--file-filter=SSH Keys | *.pem *.key *.ppk id_* *'
+      : '--file-filter=JSON (*.json) | *.json'
+  return new Promise((resolve) => {
+    execFile(
+      'zenity',
+      ['--file-selection', filterArg],
+      { timeout: 120_000, encoding: 'utf8' },
+      (err, stdout) => {
+        if (err) {
+          resolve(null)
+          return
+        }
+        const picked = stdout.trim()
+        resolve(picked.length > 0 ? picked : null)
+      }
+    )
+  })
+}
+
+function normalizeStoredHost(raw: unknown): StoredVpsHost | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const r = raw as Partial<StoredVpsHost>
+  if (typeof r.id !== 'string' || typeof r.name !== 'string' || typeof r.host !== 'string') {
+    return null
+  }
+  const authMethod: AuthMethod =
+    r.authMethod === 'key_file' ||
+    r.authMethod === 'key_text' ||
+    r.authMethod === 'password' ||
+    r.authMethod === 'none'
+      ? r.authMethod
+      : 'none'
+  const port = typeof r.port === 'number' && Number.isInteger(r.port) ? r.port : 22
+  return {
+    id: r.id,
+    name: r.name,
+    group: typeof r.group === 'string' ? r.group : '',
+    tags: Array.isArray(r.tags) ? r.tags.filter((t): t is string => typeof t === 'string') : [],
+    host: r.host,
+    port,
+    username: typeof r.username === 'string' ? r.username : 'root',
+    authMethod,
+    keyPath: typeof r.keyPath === 'string' && r.keyPath.length > 0 ? r.keyPath : null,
+    notes: typeof r.notes === 'string' ? r.notes : '',
+    pinned: Boolean(r.pinned),
+    createdAt: typeof r.createdAt === 'number' ? r.createdAt : 0,
+    updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : 0
+  }
+}
+
+function normalizeStoredSnippet(raw: unknown): StoredSnippet | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const r = raw as Partial<StoredSnippet>
+  if (typeof r.id !== 'string' || typeof r.name !== 'string' || typeof r.command !== 'string') {
+    return null
+  }
+  return {
+    id: r.id,
+    name: r.name,
+    command: r.command,
+    group: typeof r.group === 'string' ? r.group : '',
+    tags: Array.isArray(r.tags) ? r.tags.filter((t): t is string => typeof t === 'string') : [],
+    description: typeof r.description === 'string' ? r.description : '',
+    createdAt: typeof r.createdAt === 'number' ? r.createdAt : 0,
+    updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : 0
+  }
+}
+
+async function readStoredHosts(orca: OrcaWorkerApi): Promise<StoredVpsHost[]> {
+  const raw = await orca.storage.get(STORAGE_HOSTS_KEY)
+  if (!Array.isArray(raw)) return []
+  return raw.map(normalizeStoredHost).filter((item): item is StoredVpsHost => item !== null)
+}
+
+async function readStoredSnippets(orca: OrcaWorkerApi): Promise<StoredSnippet[]> {
+  const raw = await orca.storage.get(STORAGE_SNIPPETS_KEY)
+  if (!Array.isArray(raw)) return []
+  return raw.map(normalizeStoredSnippet).filter((item): item is StoredSnippet => item !== null)
+}
+
+async function readSelectedWorkspaceId(orca: OrcaWorkerApi): Promise<string | null> {
+  const raw = await orca.storage.get(STORAGE_WORKSPACE_ID_KEY)
+  return typeof raw === 'string' && raw.length > 0 ? raw : null
+}
+
+/**
+ * Creates the Orca worker entrypoint with injectable dependencies for deterministic tests.
+ * Formula: Wires storage/secrets CRUD, workspace/terminal resolution, askpass/temp-key lifecycle.
+ * Warning: Always invokes cleanup on deactivate() so ephemeral HTTP/key handles never linger.
+ */
+export function createWorker(deps: WorkerDeps = {}) {
+  const platform = deps.platform ?? process.platform
+  const detectSsh = deps.detectSshBinary ?? (() => detectSshBinary(platform))
+  const pickFile = deps.pickFile ?? ((kind: 'key' | 'json') => pickSystemFile(kind, platform))
+  const readFileText = deps.readFileText ?? ((p: string) => readFileSync(p, 'utf8'))
+  const writeClipboard =
+    deps.writeClipboard ?? ((text: string) => writeOsClipboard(text, platform))
+  const askpassFactory = deps.askpassFactory ?? createOneTimeAskpassServer
+  const askpassScriptFactory = deps.askpassScriptFactory ?? createAskpassScript
+  const tempKeyFactory = deps.tempKeyFactory ?? createTempPrivateKeyFile
+  const checkExists = deps.existsSync ?? existsSync
+  const now = deps.now ?? (() => Date.now())
+
+  const activeHandles = new Set<DisposableHandle>()
+
+  const cleanup = (): void => {
+    for (const handle of activeHandles) {
+      try {
+        void handle.dispose()
+      } catch {
+        // Ignore cleanup failures during teardown.
+      }
+    }
+    activeHandles.clear()
+  }
+
+  return Object.assign(
+    function activate(orca: OrcaWorkerApi): void {
+      let lastNotice: string | null = null
+
+      const trackHandle = <T extends DisposableHandle>(handle: T): T => {
+        activeHandles.add(handle)
+        return handle
+      }
+
+      const resolveWorkspacesAndTerminals = async (selectedWorkspaceId: string | null): Promise<{
+        focusedWorkspaceId: string | null
+        effectiveWorkspaceId: string | null
+        workspaces: WorkspaceOption[]
+        terminals: TerminalOption[]
+      }> => {
+        let focusedCtx: {
+          workspaceId?: string
+          terminals: { id: string; title?: string }[]
+        } | null = null
+        try {
+          focusedCtx = await orca.host.call('workspace.readContext', undefined)
+        } catch {
+          focusedCtx = null
+        }
+
+        const focusedWorkspaceId = focusedCtx?.workspaceId ?? null
+        let rawWorkspaces: {
+          id: string
+          name: string
+          kind: 'worktree' | 'folder'
+          path: string
+          hostId: string | null
+        }[] = []
+        try {
+          const listRes = await orca.host.call('workspace.list', undefined)
+          rawWorkspaces = listRes.workspaces
+        } catch {
+          rawWorkspaces = []
+        }
+
+        const workspaces: WorkspaceOption[] = rawWorkspaces.map((w) => ({
+          id: w.id,
+          name: w.name,
+          kind: w.kind,
+          path: w.path,
+          hostId: w.hostId,
+          focused: focusedWorkspaceId === w.id
+        }))
+
+        const selectedValid =
+          selectedWorkspaceId && workspaces.some((w) => w.id === selectedWorkspaceId)
+            ? selectedWorkspaceId
+            : null
+        const firstLocal =
+          workspaces.find((w) => w.hostId === 'local' || w.hostId === null)?.id ?? null
+        const effectiveWorkspaceId =
+          selectedValid ?? focusedWorkspaceId ?? firstLocal ?? workspaces[0]?.id ?? null
+
+        let terminals: TerminalOption[] = []
+        if (effectiveWorkspaceId) {
+          if (orca.host.has('terminal.list')) {
+            try {
+              const termRes = await orca.host.call('terminal.list', {
+                workspaceId: effectiveWorkspaceId
+              })
+              terminals = termRes.terminals.map((t) => ({
+                id: t.id,
+                title: t.title?.trim() || 'Terminal',
+                workspaceId: effectiveWorkspaceId
+              }))
+            } catch {
+              // Fall through to focused workspace terminals if available.
+            }
+          }
+          if (terminals.length === 0 && focusedWorkspaceId === effectiveWorkspaceId && focusedCtx) {
+            terminals = focusedCtx.terminals.map((t) => ({
+              id: t.id,
+              title: t.title?.trim() || 'Terminal',
+              workspaceId: effectiveWorkspaceId
+            }))
+          }
+        }
+
+        return { focusedWorkspaceId, effectiveWorkspaceId, workspaces, terminals }
+      }
+
+      const buildSnapshot = async (): Promise<VpsSnapshot> => {
+        const ssh = detectSsh()
+        const [storedHosts, storedSnippets, selectedWorkspaceId] = await Promise.all([
+          readStoredHosts(orca),
+          readStoredSnippets(orca),
+          readSelectedWorkspaceId(orca)
+        ])
+
+        let secretsProtection: VpsSnapshot['secretsProtection'] = 'unknown'
+        try {
+          const prot = await orca.host.call('secrets.protection', undefined)
+          secretsProtection = prot.status
+        } catch {
+          secretsProtection = 'unknown'
+        }
+
+        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId)
+
+        const hosts: VpsHostSummary[] = await Promise.all(
+          sortVpsList(storedHosts).map(async (h) => {
+            const [pw, pp, kt] = await Promise.all([
+              orca.secrets.get(secretKey(h.id, 'password')),
+              orca.secrets.get(secretKey(h.id, 'passphrase')),
+              orca.secrets.get(secretKey(h.id, 'keyText'))
+            ])
+            const hasPassword = Boolean(pw)
+            const hasPassphrase = Boolean(pp)
+            const hasKeyText = Boolean(kt)
+            const keyFileExists =
+              h.authMethod === 'key_file' && Boolean(h.keyPath) && checkExists(h.keyPath!)
+
+            let authReady = false
+            let authStatusLabel: VpsHostSummary['authStatusLabel'] = 'Chưa có thông tin đăng nhập'
+            if (h.authMethod === 'key_file') {
+              authReady = keyFileExists
+              authStatusLabel = keyFileExists ? 'Sẵn sàng' : 'Thiếu tệp khóa'
+            } else if (h.authMethod === 'key_text') {
+              authReady = hasKeyText
+              authStatusLabel = hasKeyText ? 'Sẵn sàng' : 'Chưa có thông tin đăng nhập'
+            } else if (h.authMethod === 'password') {
+              authReady = hasPassword
+              authStatusLabel = hasPassword ? 'Sẵn sàng' : 'Chưa có thông tin đăng nhập'
+            }
+
+            return {
+              ...h,
+              hasPassword,
+              hasPassphrase,
+              hasKeyText,
+              keyFileExists,
+              authReady,
+              authStatusLabel
+            }
+          })
+        )
+
+        const snippets: SnippetSummary[] = storedSnippets.map((s) => ({
+          ...s,
+          isDangerous: hasDangerousCommand(s.command)
+        }))
+
+        return {
+          ssh,
+          secretsProtection,
+          focusedWorkspaceId: wsData.focusedWorkspaceId,
+          selectedWorkspaceId,
+          effectiveWorkspaceId: wsData.effectiveWorkspaceId,
+          workspaces: wsData.workspaces,
+          terminals: wsData.terminals,
+          hosts,
+          snippets,
+          lastNotice
+        }
+      }
+
+      const updateStatusBar = async (snapshot: VpsSnapshot): Promise<void> => {
+        const total = snapshot.hosts.length
+        const ready = snapshot.hosts.filter((h) => h.authReady).length
+        const tone = !snapshot.ssh.available
+          ? 'warning'
+          : total === 0
+            ? 'neutral'
+            : ready === total
+              ? 'success'
+              : 'accent'
+        const text = snapshot.ssh.available
+          ? `VPS: ${total} máy chủ`
+          : 'VPS: Thiếu SSH CLI'
+        try {
+          await orca.host.call('statusBar.update', {
+            id: 'vps-status',
+            text,
+            tone,
+            tooltip: `VPS Manager — ${ready}/${total} VPS sẵn sàng kết nối`
+          })
+        } catch {
+          // Status bar may be absent in non-desktop test hosts.
+        }
+      }
+
+      const syncUi = async (): Promise<VpsSnapshot> => {
+        const snapshot = await buildSnapshot()
+        orca.panels.post('vps.snapshot', snapshot)
+        await updateStatusBar(snapshot)
+        return snapshot
+      }
+
+      const deleteAllHostSecrets = async (id: string): Promise<void> => {
+        await Promise.all([
+          orca.secrets.delete(secretKey(id, 'password')),
+          orca.secrets.delete(secretKey(id, 'passphrase')),
+          orca.secrets.delete(secretKey(id, 'keyText'))
+        ])
+      }
+
+      orca.panels.handle('vps.getSnapshot', async () => syncUi())
+
+      orca.panels.handle('vps.saveHost', async (input: SaveVpsInput) => {
+        const validation = validateVpsInput(input)
+        if (!validation.valid) {
+          const firstMsg = Object.values(validation.errors)[0] ?? 'Thông tin VPS không hợp lệ.'
+          throw hostError('invalid_params', firstMsg)
+        }
+
+        const stored = await readStoredHosts(orca)
+        const existing = input.id ? stored.find((h) => h.id === input.id) ?? null : null
+        const id = existing?.id ?? createId('vps')
+        const timestamp = now()
+        const norm = validation.normalized
+
+        if (norm.authMethod === 'key_file' && norm.keyPath && !checkExists(norm.keyPath)) {
+          throw hostError(
+            'invalid_params',
+            `Không tìm thấy tệp SSH Key tại: ${norm.keyPath}. Vui lòng chọn lại tệp.`
+          )
+        }
+
+        const [existingPw, existingKt] = await Promise.all([
+          existing ? orca.secrets.get(secretKey(id, 'password')) : Promise.resolve(null),
+          existing ? orca.secrets.get(secretKey(id, 'keyText')) : Promise.resolve(null)
+        ])
+
+        const nextPassword = input.password?.length ? input.password : undefined
+        const nextKeyText = input.keyText?.trim() ? input.keyText : undefined
+        const nextPassphrase = input.passphrase?.length ? input.passphrase : undefined
+
+        if (norm.authMethod === 'password' && !nextPassword && !existingPw) {
+          throw hostError('invalid_params', 'Vui lòng nhập mật khẩu cho phương thức Password.')
+        }
+        if (norm.authMethod === 'key_text' && !nextKeyText && !existingKt) {
+          throw hostError('invalid_params', 'Vui lòng dán nội dung SSH Private Key.')
+        }
+
+        const nextItem: StoredVpsHost = {
+          id,
+          name: norm.name,
+          group: norm.group,
+          tags: norm.tags,
+          host: norm.host,
+          port: norm.port,
+          username: norm.username,
+          authMethod: norm.authMethod,
+          keyPath: norm.authMethod === 'key_file' ? norm.keyPath : null,
+          notes: norm.notes,
+          pinned: norm.pinned,
+          createdAt: existing?.createdAt ?? timestamp,
+          updatedAt: timestamp
+        }
+
+        const updated = existing
+          ? stored.map((h) => (h.id === id ? nextItem : h))
+          : [...stored, nextItem]
+
+        // Persist metadata before mutating keyring secrets; roll back metadata if keyring fails.
+        await orca.storage.set(STORAGE_HOSTS_KEY, updated as unknown as JsonValue)
+
+        try {
+          if (norm.authMethod === 'password' && nextPassword) {
+            await orca.secrets.set(secretKey(id, 'password'), nextPassword)
+          }
+          if (norm.authMethod === 'key_text' && nextKeyText) {
+            await orca.secrets.set(secretKey(id, 'keyText'), nextKeyText)
+          }
+          if (
+            (norm.authMethod === 'key_file' || norm.authMethod === 'key_text') &&
+            nextPassphrase
+          ) {
+            await orca.secrets.set(secretKey(id, 'passphrase'), nextPassphrase)
+          }
+        } catch {
+          await orca.storage.set(STORAGE_HOSTS_KEY, stored as unknown as JsonValue)
+          throw hostError(
+            'action_failed',
+            'Kho bí mật hệ thống (OS Keyring) không khả dụng. Hãy chuyển sang dùng "SSH Key (chọn tệp)" hoặc kiểm tra keyring.'
+          )
+        }
+
+        // Cascade delete obsolete secrets only after storage & new secret writes succeed.
+        if (norm.authMethod === 'none') {
+          await deleteAllHostSecrets(id)
+        } else if (norm.authMethod === 'password') {
+          await Promise.all([
+            orca.secrets.delete(secretKey(id, 'passphrase')),
+            orca.secrets.delete(secretKey(id, 'keyText'))
+          ])
+        } else if (norm.authMethod === 'key_file') {
+          await Promise.all([
+            orca.secrets.delete(secretKey(id, 'password')),
+            orca.secrets.delete(secretKey(id, 'keyText'))
+          ])
+        } else if (norm.authMethod === 'key_text') {
+          await orca.secrets.delete(secretKey(id, 'password'))
+        }
+
+        lastNotice = `Đã lưu cấu hình VPS "${nextItem.name}".`
+        return syncUi()
+      })
+
+      orca.panels.handle('vps.duplicateHost', async ({ id }) => {
+        const stored = await readStoredHosts(orca)
+        const source = stored.find((h) => h.id === id)
+        if (!source) {
+          throw hostError('invalid_params', 'Không tìm thấy VPS cần nhân bản.')
+        }
+        const timestamp = now()
+        const clone: StoredVpsHost = {
+          ...source,
+          id: createId('vps'),
+          name: `${source.name} (Bản sao)`,
+          authMethod: 'none',
+          keyPath: null,
+          pinned: false,
+          tags: [...source.tags],
+          createdAt: timestamp,
+          updatedAt: timestamp
+        }
+        await orca.storage.set(STORAGE_HOSTS_KEY, [...stored, clone] as unknown as JsonValue)
+        lastNotice = `Đã nhân bản VPS "${clone.name}" (chưa gắn bí mật đăng nhập).`
+        return syncUi()
+      })
+
+      orca.panels.handle('vps.deleteHost', async ({ id }) => {
+        const stored = await readStoredHosts(orca)
+        const target = stored.find((h) => h.id === id)
+        const remaining = stored.filter((h) => h.id !== id)
+        await orca.storage.set(STORAGE_HOSTS_KEY, remaining as unknown as JsonValue)
+        await deleteAllHostSecrets(id)
+        lastNotice = target ? `Đã xóa VPS "${target.name}".` : 'Đã xóa VPS.'
+        return syncUi()
+      })
+
+      orca.panels.handle('vps.togglePin', async ({ id }) => {
+        const stored = await readStoredHosts(orca)
+        const updated = stored.map((h) =>
+          h.id === id ? { ...h, pinned: !h.pinned, updatedAt: now() } : h
+        )
+        await orca.storage.set(STORAGE_HOSTS_KEY, updated as unknown as JsonValue)
+        return syncUi()
+      })
+
+      orca.panels.handle('vps.connect', async ({ id }) => {
+        const ssh = detectSsh()
+        if (!ssh.available || !ssh.path) {
+          throw hostError(
+            'unavailable',
+            `Chưa tìm thấy SSH CLI trên máy. Hãy cài đặt: ${ssh.installHints.primary.command}`
+          )
+        }
+
+        const stored = await readStoredHosts(orca)
+        const host = stored.find((h) => h.id === id)
+        if (!host) {
+          throw hostError('invalid_params', 'Không tìm thấy VPS được chọn.')
+        }
+
+        if (host.authMethod === 'none') {
+          throw hostError(
+            'invalid_params',
+            `VPS "${host.name}" chưa có thông tin đăng nhập. Hãy bấm Sửa để chọn SSH Key hoặc Password.`
+          )
+        }
+
+        let effectiveKeyPath: string | null = host.keyPath
+        let secretForAskpass: string | null = null
+        let tempKeyTextToWrite: string | null = null
+
+        if (host.authMethod === 'key_file') {
+          if (!host.keyPath || !checkExists(host.keyPath)) {
+            throw hostError(
+              'invalid_params',
+              `Không tìm thấy tệp SSH Key tại: ${host.keyPath ?? '(chưa chọn)'}. Hãy bấm Sửa để chọn lại tệp.`
+            )
+          }
+          secretForAskpass = await orca.secrets.get(secretKey(host.id, 'passphrase'))
+        } else if (host.authMethod === 'key_text') {
+          const keyText = await orca.secrets.get(secretKey(host.id, 'keyText'))
+          if (!keyText || !keyText.trim()) {
+            throw hostError(
+              'invalid_params',
+              `VPS "${host.name}" chưa có nội dung SSH Key. Hãy bấm Sửa để dán lại khóa.`
+            )
+          }
+          tempKeyTextToWrite = keyText
+          secretForAskpass = await orca.secrets.get(secretKey(host.id, 'passphrase'))
+        } else if (host.authMethod === 'password') {
+          const password = await orca.secrets.get(secretKey(host.id, 'password'))
+          if (!password) {
+            throw hostError(
+              'invalid_params',
+              `VPS "${host.name}" chưa có mật khẩu. Hãy bấm Sửa để nhập mật khẩu.`
+            )
+          }
+          secretForAskpass = password
+        }
+
+        const selectedWorkspaceId = await readSelectedWorkspaceId(orca)
+        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId)
+        if (!wsData.effectiveWorkspaceId) {
+          throw hostError(
+            'unavailable',
+            'Chưa có Workspace nào đang mở trong Orca. Hãy mở một thư mục hoặc dự án trên Orca rồi thử lại.'
+          )
+        }
+
+        const localHandles: DisposableHandle[] = []
+        let askpassScriptPath: string | null = null
+
+        try {
+          if (tempKeyTextToWrite) {
+            const tempKey = trackHandle(tempKeyFactory(tempKeyTextToWrite, platform, 20_000))
+            localHandles.push(tempKey)
+            effectiveKeyPath = tempKey.path
+          }
+          if (secretForAskpass && secretForAskpass.length > 0) {
+            const srv = trackHandle(await askpassFactory(secretForAskpass, 30_000))
+            localHandles.push(srv)
+            const script = trackHandle(
+              askpassScriptFactory(srv.port, srv.token, platform, 35_000)
+            )
+            localHandles.push(script)
+            askpassScriptPath = script.path
+          }
+
+          const command = buildSshLaunchCommand({
+            sshBinaryPath: ssh.path,
+            host: host.host,
+            port: host.port,
+            username: host.username,
+            authMethod: host.authMethod,
+            keyPath: effectiveKeyPath,
+            askpassScriptPath,
+            platform
+          })
+
+          const created = await orca.host.call('terminal.create', {
+            workspaceId: wsData.effectiveWorkspaceId,
+            title: `SSH: ${host.name}`,
+            command
+          })
+
+          if (orca.host.has('terminal.focus')) {
+            try {
+              await orca.host.call('terminal.focus', { terminalId: created.terminalId })
+            } catch {
+              // Focus is best-effort; terminal tab is already created.
+            }
+          }
+
+          const warning = askpassScriptPath
+            ? 'Nếu đây là lần đầu kết nối và bạn xác nhận fingerprint lâu hơn 30 giây, hãy bấm Kết nối lại.'
+            : undefined
+          lastNotice = `Đã mở kết nối SSH tới "${host.name}" (${host.username}@${host.host}:${host.port}).`
+          const snapshot = await syncUi()
+          return { snapshot, terminalId: created.terminalId, ...(warning ? { warning } : {}) }
+        } catch (err) {
+          for (const h of localHandles) {
+            activeHandles.delete(h)
+            try {
+              void h.dispose()
+            } catch {
+              // Ignore disposal failures.
+            }
+          }
+          throw err
+        }
+      })
+
+      orca.panels.handle('vps.pickFile', async ({ kind }) => {
+        try {
+          const picked = await pickFile(kind)
+          return { path: picked }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          throw hostError('action_failed', msg)
+        }
+      })
+
+      orca.panels.handle('vps.saveSnippet', async (input: SaveSnippetInput) => {
+        const validation = validateSnippetInput(input)
+        if (!validation.valid) {
+          const firstMsg = Object.values(validation.errors)[0] ?? 'Dữ liệu Snippet không hợp lệ.'
+          throw hostError('invalid_params', firstMsg)
+        }
+        const stored = await readStoredSnippets(orca)
+        const existing = input.id ? stored.find((s) => s.id === input.id) ?? null : null
+        const id = existing?.id ?? createId('snp')
+        const timestamp = now()
+        const norm = validation.normalized
+
+        const nextItem: StoredSnippet = {
+          id,
+          name: norm.name,
+          command: norm.command,
+          group: norm.group,
+          tags: norm.tags,
+          description: norm.description,
+          createdAt: existing?.createdAt ?? timestamp,
+          updatedAt: timestamp
+        }
+
+        const updated = existing
+          ? stored.map((s) => (s.id === id ? nextItem : s))
+          : [...stored, nextItem]
+
+        await orca.storage.set(STORAGE_SNIPPETS_KEY, updated as unknown as JsonValue)
+        lastNotice = `Đã lưu Snippet "${nextItem.name}".`
+        return syncUi()
+      })
+
+      orca.panels.handle('vps.deleteSnippet', async ({ id }) => {
+        const stored = await readStoredSnippets(orca)
+        const target = stored.find((s) => s.id === id)
+        const remaining = stored.filter((s) => s.id !== id)
+        await orca.storage.set(STORAGE_SNIPPETS_KEY, remaining as unknown as JsonValue)
+        lastNotice = target ? `Đã xóa Snippet "${target.name}".` : 'Đã xóa Snippet.'
+        return syncUi()
+      })
+
+      orca.panels.handle('vps.copySnippet', async ({ id }) => {
+        const stored = await readStoredSnippets(orca)
+        const snippet = stored.find((s) => s.id === id)
+        if (!snippet) {
+          throw hostError('invalid_params', 'Không tìm thấy Snippet cần sao chép.')
+        }
+        try {
+          writeClipboard(snippet.command)
+          return { copied: true as const }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          throw hostError('action_failed', `Không sao chép được vào clipboard: ${msg}`)
+        }
+      })
+
+      orca.panels.handle('vps.sendSnippet', async ({ id, terminalId, enter }) => {
+        const stored = await readStoredSnippets(orca)
+        const snippet = stored.find((s) => s.id === id)
+        if (!snippet) {
+          throw hostError('invalid_params', 'Không tìm thấy Snippet cần gửi.')
+        }
+        if (!terminalId.trim()) {
+          throw hostError(
+            'invalid_params',
+            'Chưa có phiên Terminal nào đang mở. Hãy kết nối một VPS trước.'
+          )
+        }
+        const res = await orca.host.call('terminal.sendText', {
+          terminalId,
+          text: snippet.command,
+          enter
+        })
+        if (orca.host.has('terminal.focus')) {
+          try {
+            await orca.host.call('terminal.focus', { terminalId })
+          } catch {
+            // Best-effort focus after sending command.
+          }
+        }
+        return { sent: res.accepted }
+      })
+
+      orca.panels.handle('vps.refreshTerminals', async () => syncUi())
+
+      orca.panels.handle('vps.selectWorkspace', async ({ workspaceId }) => {
+        if (workspaceId && workspaceId.trim().length > 0) {
+          await orca.storage.set(STORAGE_WORKSPACE_ID_KEY, workspaceId.trim())
+        } else {
+          await orca.storage.delete(STORAGE_WORKSPACE_ID_KEY)
+        }
+        return syncUi()
+      })
+
+      orca.panels.handle('vps.pickAndPreviewImportFile', async () => {
+        const picked = await pickFile('json')
+        if (!picked) {
+          return { cancelled: true, path: null, rawJson: null, preview: null }
+        }
+        let rawJson = ''
+        try {
+          rawJson = readFileText(picked)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          throw hostError('action_failed', `Không đọc được tệp JSON: ${msg}`)
+        }
+        const [hosts, snippets] = await Promise.all([
+          readStoredHosts(orca),
+          readStoredSnippets(orca)
+        ])
+        const preview: ImportPreviewResult = parseAndPreviewImport(rawJson, hosts, snippets)
+        return { cancelled: false, path: picked, rawJson, preview }
+      })
+
+      orca.panels.handle('vps.previewImport', async ({ rawJson }) => {
+        const [hosts, snippets] = await Promise.all([
+          readStoredHosts(orca),
+          readStoredSnippets(orca)
+        ])
+        return parseAndPreviewImport(rawJson, hosts, snippets)
+      })
+
+      orca.panels.handle(
+        'vps.applyImport',
+        async ({ rawJson, mode }: { rawJson: string; mode: ImportMergeMode }): Promise<ApplyImportResult> => {
+          const [hosts, snippets] = await Promise.all([
+            readStoredHosts(orca),
+            readStoredSnippets(orca)
+          ])
+          const preview = parseAndPreviewImport(rawJson, hosts, snippets)
+          if (!preview.valid) {
+            throw hostError('invalid_params', preview.error ?? 'Tệp nhập không hợp lệ.')
+          }
+          const merged = applyImportMerge(preview, hosts, snippets, mode, { now })
+          await Promise.all([
+            orca.storage.set(STORAGE_HOSTS_KEY, merged.hosts as unknown as JsonValue),
+            orca.storage.set(STORAGE_SNIPPETS_KEY, merged.snippets as unknown as JsonValue)
+          ])
+          lastNotice = `Đã nhập ${merged.addedHosts} VPS mới, cập nhật ${merged.updatedHosts} VPS và ${merged.addedSnippets + merged.updatedSnippets} Snippets.`
+          const snapshot = await syncUi()
+          return {
+            snapshot,
+            addedHosts: merged.addedHosts,
+            updatedHosts: merged.updatedHosts,
+            skippedHosts: merged.skippedHosts,
+            addedSnippets: merged.addedSnippets,
+            updatedSnippets: merged.updatedSnippets,
+            skippedSnippets: merged.skippedSnippets
+          }
+        }
+      )
+
+      orca.commands.register('refresh-status', async () => {
+        const snapshot = await syncUi()
+        return `VPS Manager: ${snapshot.hosts.length} VPS, ${snapshot.terminals.length} Terminal.`
+      })
+
+      void syncUi()
+    },
+    { cleanup }
+  )
+}
+
+const defaultWorker = createWorker()
+export default defaultWorker
+
+export function deactivate(): void {
+  defaultWorker.cleanup()
+}
