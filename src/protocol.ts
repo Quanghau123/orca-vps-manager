@@ -154,6 +154,9 @@ export type TerminalOption = {
   id: string
   title: string
   workspaceId: string
+  hostId: string | null
+  hostName: string | null
+  hostAddress: string | null
 }
 
 export type InstallCommandHint = {
@@ -354,7 +357,10 @@ declare module 'orca' {
     'vps.saveSnippet': { input: SaveSnippetInput; output: VpsSnapshot }
     'vps.deleteSnippet': { input: { id: string }; output: VpsSnapshot }
     'vps.copySnippet': { input: { id: string }; output: { copied: true } }
-    'vps.sendSnippet': { input: { id: string; terminalId: string; enter: boolean }; output: { sent: boolean } }
+    'vps.sendSnippet': {
+      input: { id: string; terminalId?: string; terminalIds?: string[]; enter: boolean }
+      output: { sent: boolean; sentCount: number; totalCount: number; failedTerminalIds: string[] }
+    }
     'vps.refreshTerminals': { output: VpsSnapshot }
     'vps.selectWorkspace': { input: { workspaceId: string | null }; output: VpsSnapshot }
     'vps.pickAndPreviewImportFile': {
@@ -366,7 +372,15 @@ declare module 'orca' {
       }
     }
     'vps.previewImport': { input: { rawJson: string }; output: ImportPreviewResult }
-    'vps.applyImport': { input: { rawJson: string; mode: ImportMergeMode }; output: ApplyImportResult }
+    'vps.applyImport': {
+      input: {
+        rawJson: string
+        mode: ImportMergeMode
+        selectedHostIndexes?: number[]
+        selectedSnippetIndexes?: number[]
+      }
+      output: ApplyImportResult
+    }
   }
   interface PluginPanelEvents {
     'vps.snapshot': VpsSnapshot

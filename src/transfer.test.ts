@@ -153,3 +153,35 @@ test('hasDangerousCommand, validateSnippetInput, filterSnippets, and writeOsClip
   })
   assert.deepEqual(captured, { file: 'pbcopy', input: 'docker logs -f api' })
 })
+
+test('applyImportMerge imports only explicitly selected host and snippet indexes when provided', () => {
+  const bundle = buildCleanExportBundle(
+    [
+      { ...SAMPLE_HOST, id: 'vps_1', name: 'Prod A', host: '10.0.1.1' },
+      { ...SAMPLE_HOST, id: 'vps_2', name: 'Prod B', host: '10.0.1.2' }
+    ],
+    [
+      { ...SAMPLE_SNIPPET, id: 'snp_1', name: 'Check Nginx', command: 'nginx -t' },
+      { ...SAMPLE_SNIPPET, id: 'snp_2', name: 'Restart Nginx', command: 'systemctl restart nginx' }
+    ]
+  )
+  const preview = parseAndPreviewImport(JSON.stringify(bundle), [], [])
+  assert.equal(preview.valid, true)
+
+  const partial = applyImportMerge(preview, [], [], 'skip', {
+    now: () => 5000,
+    idGenerator: (p, seq) => `${p}_${seq}`,
+    selectedHostIndexes: [1],
+    selectedSnippetIndexes: [0]
+  })
+  assert.equal(partial.addedHosts, 1)
+  assert.equal(partial.addedSnippets, 1)
+  assert.deepEqual(
+    partial.hosts.map((h) => h.name),
+    ['Prod B']
+  )
+  assert.deepEqual(
+    partial.snippets.map((s) => s.name),
+    ['Check Nginx']
+  )
+})

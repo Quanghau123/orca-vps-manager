@@ -5,6 +5,7 @@ import {
   Button,
   Callout,
   Card,
+  Checkbox,
   Code,
   Collapsible,
   EmptyState,
@@ -27,6 +28,7 @@ import {
   Tabs,
   Text,
   Textarea,
+  type Atom,
   type PanelContext
 } from 'orca'
 import {
@@ -37,6 +39,7 @@ import {
   type SaveSnippetInput,
   type SaveVpsInput,
   type SnippetSummary,
+  type TerminalOption,
   type VpsHostSummary,
   type VpsSnapshot
 } from './protocol'
@@ -79,7 +82,9 @@ const hostFieldErrorsAtom = atom<Record<string, string>>({})
 const hostFormErrorAtom = atom<string | null>(null)
 
 // Snippets tab atoms
-const selectedTerminalIdAtom = atom('selectedTerminalId', '')
+const selectedTerminalIdsAtom = atom<string[]>('selectedTerminalIds', [])
+const terminalSelectionClearedAtom = atom(false)
+const terminalTargetQueryAtom = atom('')
 const snippetQueryAtom = atom('snippetQuery', '')
 const snippetGroupFilterAtom = atom('snippetGroupFilter', ALL_FILTER)
 const snippetTagFilterAtom = atom('snippetTagFilter', ALL_FILTER)
@@ -99,9 +104,14 @@ const snippetFormErrorAtom = atom<string | null>(null)
 
 // Export / Import tab atoms
 const exportGroupAtom = atom(ALL_FILTER)
+const exportDeselectedHostIdsAtom = atom<string[]>([])
+const exportDeselectedSnippetIdsAtom = atom<string[]>([])
 const importRawJsonAtom = atom('')
 const importPreviewAtom = atom<ImportPreviewResult | null>(null)
 const importMergeModeAtom = atom<ImportMergeMode>('skip')
+const importGroupFilterAtom = atom(ALL_FILTER)
+const importDeselectedHostIndexesAtom = atom<number[]>([])
+const importDeselectedSnippetIndexesAtom = atom<number[]>([])
 
 function getErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -114,15 +124,73 @@ function setBanner(
   set(bannerNoticeAtom, { tone, text })
 }
 
-function syncSelectedTerminal(snap: VpsSnapshot): void {
-  const current = read(selectedTerminalIdAtom)
-  if (current && snap.terminals.some((t) => t.id === current)) return
-  set(selectedTerminalIdAtom, snap.terminals[0]?.id ?? '')
+function syncSelectedTerminals(snap: VpsSnapshot): void {
+  const liveIds = new Set(snap.terminals.map((t) => t.id))
+  const valid = read(selectedTerminalIdsAtom).filter((id) => liveIds.has(id))
+  if (valid.length > 0) {
+    set(selectedTerminalIdsAtom, valid)
+    set(terminalSelectionClearedAtom, false)
+    return
+  }
+  if (snap.terminals.length > 0 && !read(terminalSelectionClearedAtom)) {
+    set(selectedTerminalIdsAtom, [snap.terminals[0].id])
+    return
+  }
+  if (snap.terminals.length === 0) {
+    set(terminalSelectionClearedAtom, false)
+  }
+  set(selectedTerminalIdsAtom, [])
+}
+
+function sanitizeTerminalTitle(title: string): string {
+  const cleaned = title.replace(/\s+-EncodedCommand\s+[A-Za-z0-9+/=]+/gi, '').trim()
+  return cleaned || 'Terminal'
+}
+
+function formatTerminalPrimaryLabel(term: TerminalOption): string {
+  return term.hostName || sanitizeTerminalTitle(term.title)
+}
+
+function formatTerminalDescription(term: TerminalOption): string {
+  if (term.hostName) {
+    return term.hostAddress || 'Phiên SSH đang mở'
+  }
+  return 'Terminal workspace (chưa gắn VPS)'
+}
+
+function filterTerminals(terminals: readonly TerminalOption[], query: string): TerminalOption[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return [...terminals]
+  return terminals.filter((term) => {
+    const haystacks = [term.hostName ?? '', term.hostAddress ?? '', term.title]
+    return haystacks.some((item) => item.toLowerCase().includes(q))
+  })
+}
+
+function toggleTerminalSelection(terminalId: string, checked: boolean): void {
+  const current = read(selectedTerminalIdsAtom)
+  const next = checked
+    ? Array.from(new Set([...current, terminalId]))
+    : current.filter((id) => id !== terminalId)
+  set(selectedTerminalIdsAtom, next)
+  set(terminalSelectionClearedAtom, next.length === 0)
+}
+
+function selectTargetTerminals(targets: readonly TerminalOption[]): void {
+  const current = read(selectedTerminalIdsAtom)
+  const next = Array.from(new Set([...current, ...targets.map((t) => t.id)]))
+  set(selectedTerminalIdsAtom, next)
+  set(terminalSelectionClearedAtom, false)
+}
+
+function clearTargetTerminals(): void {
+  set(selectedTerminalIdsAtom, [])
+  set(terminalSelectionClearedAtom, true)
 }
 
 function applySnapshot(next: VpsSnapshot): void {
   set(snapshotAtom, next)
-  syncSelectedTerminal(next)
+  syncSelectedTerminals(next)
 }
 
 function openCreateVpsForm(): void {
@@ -433,15 +501,32 @@ async function copySnippet(snippet: SnippetSummary): Promise<void> {
 
 async function sendSnippet(snippet: SnippetSummary, enter: boolean): Promise<void> {
   if (read(busyAtom)) return
-  const terminalId = read(selectedTerminalIdAtom)
-  if (!terminalId) {
-    setBanner('warning', 'Chưa có phiên Terminal nào đang mở. Hãy kết nối một VPS trước.')
+  const terminalIds = read(selectedTerminalIdsAtom)
+  if (terminalIds.length === 0) {
+    setBanner('warning', 'Hãy chọn ít nhất 1 Terminal đích để gửi lệnh.')
     return
   }
   set(busyAtom, true)
   try {
-    await plugin.request('vps.sendSnippet', { id: snippet.id, terminalId, enter })
+    const res = await plugin.request('vps.sendSnippet', { id: snippet.id, terminalIds, enter })
     set(confirmDangerSnippetIdAtom, null)
+    const actionLabel = enter ? 'chạy' : 'dán'
+    if (res.failedTerminalIds.length > 0) {
+      setBanner(
+        'warning',
+        `Đã ${actionLabel} lệnh "${snippet.name}" trên ${res.sentCount}/${res.totalCount} Terminal (${res.failedTerminalIds.length} phiên không phản hồi, hãy bấm Làm mới).`
+      )
+      return
+    }
+    if (res.totalCount > 1) {
+      setBanner(
+        'success',
+        enter
+          ? `Đã chạy lệnh "${snippet.name}" trên ${res.sentCount}/${res.totalCount} Terminal đã chọn.`
+          : `Đã dán lệnh "${snippet.name}" vào ${res.sentCount}/${res.totalCount} Terminal (chưa nhấn Enter).`
+      )
+      return
+    }
     setBanner(
       'success',
       enter
@@ -483,10 +568,22 @@ async function selectWorkspace(value: string): Promise<void> {
   }
 }
 
-async function exportBundle(snap: VpsSnapshot): Promise<void> {
-  const groupSel = read(exportGroupAtom)
-  const groupFilters = groupSel === ALL_FILTER ? undefined : [groupSel]
-  const bundle = buildCleanExportBundle(snap.hosts, snap.snippets, groupFilters)
+function applyImportPreviewState(preview: ImportPreviewResult | null): void {
+  set(importPreviewAtom, preview)
+  set(importGroupFilterAtom, ALL_FILTER)
+  set(importDeselectedHostIndexesAtom, [])
+  set(importDeselectedSnippetIndexesAtom, [])
+}
+
+async function exportBundle(
+  selectedHosts: VpsSnapshot['hosts'],
+  selectedSnippets: VpsSnapshot['snippets']
+): Promise<void> {
+  if (selectedHosts.length === 0 && selectedSnippets.length === 0) {
+    setBanner('warning', 'Hãy chọn ít nhất 1 VPS hoặc Snippet để xuất.')
+    return
+  }
+  const bundle = buildCleanExportBundle(selectedHosts, selectedSnippets)
   const jsonText = JSON.stringify(bundle, null, 2)
   // Call files.saveAs synchronously from user gesture with clean non-secret snapshot data.
   try {
@@ -516,7 +613,7 @@ async function pickImportFile(): Promise<void> {
       set(importRawJsonAtom, res.rawJson)
     }
     if (res.preview) {
-      set(importPreviewAtom, res.preview)
+      applyImportPreviewState(res.preview)
       if (!res.preview.valid) {
         setBanner('danger', res.preview.error ?? 'Tệp cấu hình không hợp lệ.')
       }
@@ -526,6 +623,79 @@ async function pickImportFile(): Promise<void> {
   } finally {
     set(busyAtom, false)
   }
+}
+
+function truncateCommandPreview(command: string): string {
+  const singleLine = command.replace(/\s+/g, ' ').trim()
+  return singleLine.length > 68 ? `${singleLine.slice(0, 65)}...` : singleLine
+}
+
+function matchesTransferGroup(group: string, filter: string): boolean {
+  if (filter === ALL_FILTER) return true
+  if (filter === UNGROUPED_FILTER) return group.trim() === ''
+  return group.trim() === filter
+}
+
+type TransferSection<H, S> = {
+  groupKey: string
+  groupLabel: string
+  hosts: H[]
+  snippets: S[]
+}
+
+function buildTransferSections<H extends { group: string }, S extends { group: string }>(
+  hosts: readonly H[],
+  snippets: readonly S[],
+  groupFilter: string
+): TransferSection<H, S>[] {
+  const byGroup = new Map<string, { hosts: H[]; snippets: S[] }>()
+  const ensure = (rawGroup: string): { hosts: H[]; snippets: S[] } => {
+    const key = rawGroup.trim() || UNGROUPED_FILTER
+    const existing = byGroup.get(key)
+    if (existing) return existing
+    const bucket = { hosts: [], snippets: [] }
+    byGroup.set(key, bucket)
+    return bucket
+  }
+  for (const h of hosts) {
+    if (matchesTransferGroup(h.group, groupFilter)) ensure(h.group).hosts.push(h)
+  }
+  for (const s of snippets) {
+    if (matchesTransferGroup(s.group, groupFilter)) ensure(s.group).snippets.push(s)
+  }
+  return [...byGroup.entries()]
+    .sort(([a], [b]) => {
+      if (a === UNGROUPED_FILTER) return 1
+      if (b === UNGROUPED_FILTER) return -1
+      return a.localeCompare(b, 'vi')
+    })
+    .map(([groupKey, bucket]) => ({
+      groupKey,
+      groupLabel: groupKey === UNGROUPED_FILTER ? 'Chưa phân nhóm' : `Nhóm: ${groupKey}`,
+      hosts: bucket.hosts,
+      snippets: bucket.snippets
+    }))
+}
+
+function toggleDeselectedItem<T>(deselectedAtom: Atom<T[]>, value: T, checked: boolean): void {
+  const current = read(deselectedAtom)
+  set(
+    deselectedAtom,
+    checked ? current.filter((x) => x !== value) : Array.from(new Set([...current, value]))
+  )
+}
+
+function setDeselectedGroupItems<T>(
+  deselectedAtom: Atom<T[]>,
+  values: readonly T[],
+  checked: boolean
+): void {
+  const current = new Set(read(deselectedAtom))
+  for (const v of values) {
+    if (checked) current.delete(v)
+    else current.add(v)
+  }
+  set(deselectedAtom, [...current])
 }
 
 function collectGroups(items: readonly { group: string }[]): string[] {
@@ -967,6 +1137,9 @@ export default function Panel() {
   const snippetQuery = read(snippetQueryAtom)
   const snippetGroupFilter = read(snippetGroupFilterAtom)
   const snippetTagFilter = read(snippetTagFilterAtom)
+  const selectedTerminalIds = read(selectedTerminalIdsAtom)
+  const terminalTargetQuery = read(terminalTargetQueryAtom)
+  const filteredTerminals = filterTerminals(snap.terminals, terminalTargetQuery)
   const filteredSnippets = filterSnippets(
     snap.snippets,
     snippetQuery,
@@ -979,8 +1152,47 @@ export default function Panel() {
     snippetTagFilter !== ALL_FILTER
 
   const allGroups = collectGroups([...snap.hosts, ...snap.snippets])
+  const exportGroupFilter = read(exportGroupAtom)
+  const exportDeselectedHostSet = new Set(read(exportDeselectedHostIdsAtom))
+  const exportDeselectedSnippetSet = new Set(read(exportDeselectedSnippetIdsAtom))
+  const exportSections = buildTransferSections(snap.hosts, snap.snippets, exportGroupFilter)
+  const exportFilteredHosts = exportSections.flatMap((s) => s.hosts)
+  const exportFilteredSnippets = exportSections.flatMap((s) => s.snippets)
+  const selectedExportHosts = exportFilteredHosts.filter((h) => !exportDeselectedHostSet.has(h.id))
+  const selectedExportSnippets = exportFilteredSnippets.filter(
+    (s) => !exportDeselectedSnippetSet.has(s.id)
+  )
+
   const preview = read(importPreviewAtom)
   const rawImportJson = read(importRawJsonAtom)
+  const importGroupFilter = read(importGroupFilterAtom)
+  const importDeselectedHostSet = new Set(read(importDeselectedHostIndexesAtom))
+  const importDeselectedSnippetSet = new Set(read(importDeselectedSnippetIndexesAtom))
+  const previewHostEntries = (preview?.hosts ?? []).map((item) => ({
+    ...item,
+    group: item.host.group
+  }))
+  const previewSnippetEntries = (preview?.snippets ?? []).map((item) => ({
+    ...item,
+    group: item.snippet.group
+  }))
+  const importGroups = collectGroups([...previewHostEntries, ...previewSnippetEntries])
+  const importHasUngrouped = [...previewHostEntries, ...previewSnippetEntries].some(
+    (x) => x.group.trim() === ''
+  )
+  const importSections = buildTransferSections(
+    previewHostEntries,
+    previewSnippetEntries,
+    importGroupFilter
+  )
+  const importFilteredHosts = importSections.flatMap((s) => s.hosts)
+  const importFilteredSnippets = importSections.flatMap((s) => s.snippets)
+  const selectedImportHosts = previewHostEntries.filter(
+    (item) => !importDeselectedHostSet.has(item.index)
+  )
+  const selectedImportSnippets = previewSnippetEntries.filter(
+    (item) => !importDeselectedSnippetSet.has(item.index)
+  )
 
   const handlePreviewJson = async (): Promise<void> => {
     if (!rawImportJson.trim()) {
@@ -990,7 +1202,7 @@ export default function Panel() {
     set(busyAtom, true)
     try {
       const res = await plugin.request('vps.previewImport', { rawJson: rawImportJson })
-      set(importPreviewAtom, res)
+      applyImportPreviewState(res)
     } catch (err) {
       setBanner('danger', getErrorMessage(err))
     } finally {
@@ -1003,15 +1215,21 @@ export default function Panel() {
       setBanner('warning', 'Thiếu nội dung JSON cần nhập.')
       return
     }
+    if (selectedImportHosts.length === 0 && selectedImportSnippets.length === 0) {
+      setBanner('warning', 'Hãy chọn ít nhất 1 VPS hoặc Snippet cần nhập.')
+      return
+    }
     set(busyAtom, true)
     try {
       const res = await plugin.request('vps.applyImport', {
         rawJson: rawImportJson,
-        mode: read(importMergeModeAtom)
+        mode: read(importMergeModeAtom),
+        selectedHostIndexes: selectedImportHosts.map((h) => h.index),
+        selectedSnippetIndexes: selectedImportSnippets.map((s) => s.index)
       })
       applySnapshot(res.snapshot)
       set(importRawJsonAtom, '')
-      set(importPreviewAtom, null)
+      applyImportPreviewState(null)
       setBanner(
         'success',
         `Đã nhập: ${res.addedHosts} VPS mới, ${res.updatedHosts} VPS cập nhật, ${res.addedSnippets + res.updatedSnippets} Snippets.`
@@ -1380,35 +1598,86 @@ export default function Panel() {
             <Stack gap="sm">
               <Box padding="sm" border radius="md" background="muted">
                 <Stack gap="xs">
-                  <Row justify="between" align="center">
-                    <Text size="xs" weight="semibold">
-                      Terminal đích để gửi lệnh
-                    </Text>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      icon="refresh"
-                      disabled={isBusy}
-                      onPress={refreshSnapshot}
-                    >
-                      Làm mới
-                    </Button>
+                  <Row justify="between" align="center" wrap gap="xs">
+                    <Row gap="xs" align="center">
+                      <Text size="xs" weight="semibold">
+                        Terminal đích để gửi lệnh
+                      </Text>
+                      {snap.terminals.length > 0 ? (
+                        <Badge tone={selectedTerminalIds.length > 0 ? 'accent' : 'neutral'}>
+                          {`Đã chọn ${selectedTerminalIds.length}/${snap.terminals.length}`}
+                        </Badge>
+                      ) : null}
+                    </Row>
+                    <Row gap="xs" align="center">
+                      {snap.terminals.length > 1 ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={isBusy || filteredTerminals.length === 0}
+                          onPress={() => selectTargetTerminals(filteredTerminals)}
+                        >
+                          Chọn tất cả
+                        </Button>
+                      ) : null}
+                      {selectedTerminalIds.length > 0 && snap.terminals.length > 1 ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={isBusy}
+                          onPress={clearTargetTerminals}
+                        >
+                          Bỏ chọn
+                        </Button>
+                      ) : null}
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        icon="refresh"
+                        disabled={isBusy}
+                        onPress={refreshSnapshot}
+                      >
+                        Làm mới
+                      </Button>
+                    </Row>
                   </Row>
                   {snap.terminals.length === 0 ? (
                     <Text size="xs" muted>
                       Chưa có phiên Terminal nào đang mở. Hãy kết nối một VPS trước khi gửi Snippet.
                     </Text>
                   ) : (
-                    <Select
-                      label="Terminal đích"
-                      labelHidden
-                      value={read(selectedTerminalIdAtom)}
-                      options={snap.terminals.map((t) => ({
-                        value: t.id,
-                        label: t.title
-                      }))}
-                      onChange={(v) => set(selectedTerminalIdAtom, v)}
-                    />
+                    <Stack gap="xs">
+                      {snap.terminals.length > 1 ? (
+                        <Input
+                          label="Tìm Terminal đích"
+                          labelHidden
+                          type="search"
+                          placeholder="Tìm tên VPS, IP hoặc tiêu đề tab..."
+                          value={terminalTargetQuery}
+                          onChange={(v) => set(terminalTargetQueryAtom, v)}
+                        />
+                      ) : null}
+                      {filteredTerminals.length === 0 ? (
+                        <Text size="xs" muted>
+                          Không tìm thấy phiên Terminal nào khớp từ khóa.
+                        </Text>
+                      ) : (
+                        <Box maxHeight={180} scroll="y">
+                          <Stack gap="xs">
+                            {filteredTerminals.map((term) => (
+                              <Checkbox
+                                key={term.id}
+                                label={formatTerminalPrimaryLabel(term)}
+                                description={formatTerminalDescription(term)}
+                                checked={selectedTerminalIds.includes(term.id)}
+                                disabled={isBusy}
+                                onChange={(checked) => toggleTerminalSelection(term.id, checked)}
+                              />
+                            ))}
+                          </Stack>
+                        </Box>
+                      )}
+                    </Stack>
                   )}
                 </Stack>
               </Box>
@@ -1520,7 +1789,9 @@ export default function Panel() {
                         <Callout tone="warning" title="Xác nhận chạy lệnh rủi ro" icon="warning">
                           <Stack gap="xs">
                             <Text size="xs">
-                              Lệnh này có từ khóa nguy hiểm và sẽ thực thi ngay khi gửi. Bạn chắc chắn muốn chạy?
+                              {selectedTerminalIds.length > 1
+                                ? `Lệnh này có từ khóa nguy hiểm và sẽ chạy ngay trên ${selectedTerminalIds.length} Terminal đã chọn. Bạn chắc chắn muốn chạy?`
+                                : 'Lệnh này có từ khóa nguy hiểm và sẽ thực thi ngay khi gửi. Bạn chắc chắn muốn chạy?'}
                             </Text>
                             <Row gap="xs">
                               <Button
@@ -1629,26 +1900,168 @@ export default function Panel() {
                 description="Loại bỏ 100% Mật khẩu, Passphrase và SSH Private Key khỏi tệp kết quả."
               >
                 <Stack gap="sm">
-                  <Field label="Phạm vi xuất">
+                  <Field label="Phạm vi nhóm">
                     <Select
                       label="Phạm vi xuất"
                       labelHidden
-                      value={read(exportGroupAtom)}
+                      value={exportGroupFilter}
                       options={[
                         { value: ALL_FILTER, label: 'Tất cả VPS & Snippets' },
                         { value: UNGROUPED_FILTER, label: 'Chỉ mục chưa phân nhóm' },
                         ...allGroups.map((g) => ({ value: g, label: `Nhóm: ${g}` }))
                       ]}
-                      onChange={(v) => set(exportGroupAtom, v)}
+                      onChange={(v) => {
+                        set(exportGroupAtom, v)
+                        set(exportDeselectedHostIdsAtom, [])
+                        set(exportDeselectedSnippetIdsAtom, [])
+                      }}
                     />
                   </Field>
+
+                  <Box padding="sm" border radius="md" background="muted">
+                    <Stack gap="xs">
+                      <Row justify="between" align="center" wrap gap="xs">
+                        <Badge
+                          tone={
+                            selectedExportHosts.length + selectedExportSnippets.length > 0
+                              ? 'accent'
+                              : 'neutral'
+                          }
+                        >
+                          {`Đã chọn ${selectedExportHosts.length} VPS · ${selectedExportSnippets.length} Snippet`}
+                        </Badge>
+                        {exportSections.length > 0 ? (
+                          <Row gap="xs" align="center">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={isBusy}
+                              onPress={() => {
+                                setDeselectedGroupItems(
+                                  exportDeselectedHostIdsAtom,
+                                  exportFilteredHosts.map((h) => h.id),
+                                  true
+                                )
+                                setDeselectedGroupItems(
+                                  exportDeselectedSnippetIdsAtom,
+                                  exportFilteredSnippets.map((s) => s.id),
+                                  true
+                                )
+                              }}
+                            >
+                              Chọn tất cả
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={isBusy}
+                              onPress={() => {
+                                setDeselectedGroupItems(
+                                  exportDeselectedHostIdsAtom,
+                                  exportFilteredHosts.map((h) => h.id),
+                                  false
+                                )
+                                setDeselectedGroupItems(
+                                  exportDeselectedSnippetIdsAtom,
+                                  exportFilteredSnippets.map((s) => s.id),
+                                  false
+                                )
+                              }}
+                            >
+                              Bỏ chọn
+                            </Button>
+                          </Row>
+                        ) : null}
+                      </Row>
+
+                      {exportSections.length === 0 ? (
+                        <Text size="xs" muted>
+                          Không có VPS hoặc Snippet nào trong phạm vi này.
+                        </Text>
+                      ) : (
+                        <Box maxHeight={220} scroll="y">
+                          <Stack gap="sm">
+                            {exportSections.map((section) => {
+                              const allChecked =
+                                section.hosts.every((h) => !exportDeselectedHostSet.has(h.id)) &&
+                                section.snippets.every((s) => !exportDeselectedSnippetSet.has(s.id))
+                              return (
+                                <Stack key={section.groupKey} gap="xs">
+                                  <Row justify="between" align="center" gap="xs">
+                                    <Text size="xs" weight="semibold">
+                                      {`${section.groupLabel} (${section.hosts.length} VPS · ${section.snippets.length} Snippet)`}
+                                    </Text>
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      disabled={isBusy}
+                                      onPress={() => {
+                                        setDeselectedGroupItems(
+                                          exportDeselectedHostIdsAtom,
+                                          section.hosts.map((h) => h.id),
+                                          !allChecked
+                                        )
+                                        setDeselectedGroupItems(
+                                          exportDeselectedSnippetIdsAtom,
+                                          section.snippets.map((s) => s.id),
+                                          !allChecked
+                                        )
+                                      }}
+                                    >
+                                      {allChecked ? 'Bỏ nhóm' : 'Chọn nhóm'}
+                                    </Button>
+                                  </Row>
+                                  {section.hosts.map((hostItem) => (
+                                    <Checkbox
+                                      key={hostItem.id}
+                                      label={`[VPS] ${hostItem.name}`}
+                                      description={`${hostItem.username}@${hostItem.host}:${hostItem.port}`}
+                                      checked={!exportDeselectedHostSet.has(hostItem.id)}
+                                      disabled={isBusy}
+                                      onChange={(checked) =>
+                                        toggleDeselectedItem(
+                                          exportDeselectedHostIdsAtom,
+                                          hostItem.id,
+                                          checked
+                                        )
+                                      }
+                                    />
+                                  ))}
+                                  {section.snippets.map((snippetItem) => (
+                                    <Checkbox
+                                      key={snippetItem.id}
+                                      label={`[Snippet] ${snippetItem.name}`}
+                                      description={truncateCommandPreview(snippetItem.command)}
+                                      checked={!exportDeselectedSnippetSet.has(snippetItem.id)}
+                                      disabled={isBusy}
+                                      onChange={(checked) =>
+                                        toggleDeselectedItem(
+                                          exportDeselectedSnippetIdsAtom,
+                                          snippetItem.id,
+                                          checked
+                                        )
+                                      }
+                                    />
+                                  ))}
+                                </Stack>
+                              )
+                            })}
+                          </Stack>
+                        </Box>
+                      )}
+                    </Stack>
+                  </Box>
+
                   <Row gap="xs">
                     <Button
                       size="sm"
                       tone="accent"
                       icon="download"
-                      disabled={isBusy}
-                      onPress={() => exportBundle(snap)}
+                      disabled={
+                        isBusy ||
+                        (selectedExportHosts.length === 0 && selectedExportSnippets.length === 0)
+                      }
+                      onPress={() => exportBundle(selectedExportHosts, selectedExportSnippets)}
                     >
                       Xuất cấu hình (Không kèm mật khẩu)
                     </Button>
@@ -1660,7 +2073,7 @@ export default function Panel() {
 
               <Card
                 title="Nhập cấu hình từ tệp chia sẻ"
-                description="Xem trước mục mới / mục trùng trước khi ghi vào danh sách VPS của bạn."
+                description="Xem trước mục mới / mục trùng và chọn từng nhóm hoặc từng mục trước khi nhập."
               >
                 <Stack gap="sm">
                   <Row gap="xs" wrap>
@@ -1684,7 +2097,7 @@ export default function Panel() {
                       value={rawImportJson}
                       onChange={(v) => {
                         set(importRawJsonAtom, v)
-                        set(importPreviewAtom, null)
+                        applyImportPreviewState(null)
                       }}
                     />
                   </Field>
@@ -1728,6 +2141,163 @@ export default function Panel() {
                               }
                             ]}
                           />
+
+                          {importGroups.length > 0 || importHasUngrouped ? (
+                            <Field label="Lọc nhóm trong tệp">
+                              <Select
+                                label="Lọc nhóm trong tệp"
+                                labelHidden
+                                value={importGroupFilter}
+                                options={[
+                                  { value: ALL_FILTER, label: 'Tất cả nhóm trong tệp' },
+                                  ...(importHasUngrouped
+                                    ? [{ value: UNGROUPED_FILTER, label: 'Chỉ mục chưa phân nhóm' }]
+                                    : []),
+                                  ...importGroups.map((g) => ({ value: g, label: `Nhóm: ${g}` }))
+                                ]}
+                                onChange={(v) => set(importGroupFilterAtom, v)}
+                              />
+                            </Field>
+                          ) : null}
+
+                          <Row justify="between" align="center" wrap gap="xs">
+                            <Badge
+                              tone={
+                                selectedImportHosts.length + selectedImportSnippets.length > 0
+                                  ? 'accent'
+                                  : 'neutral'
+                              }
+                            >
+                              {`Sẽ nhập ${selectedImportHosts.length} VPS · ${selectedImportSnippets.length} Snippet`}
+                            </Badge>
+                            {importSections.length > 0 ? (
+                              <Row gap="xs" align="center">
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={isBusy}
+                                  onPress={() => {
+                                    setDeselectedGroupItems(
+                                      importDeselectedHostIndexesAtom,
+                                      importFilteredHosts.map((h) => h.index),
+                                      true
+                                    )
+                                    setDeselectedGroupItems(
+                                      importDeselectedSnippetIndexesAtom,
+                                      importFilteredSnippets.map((s) => s.index),
+                                      true
+                                    )
+                                  }}
+                                >
+                                  Chọn tất cả
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={isBusy}
+                                  onPress={() => {
+                                    setDeselectedGroupItems(
+                                      importDeselectedHostIndexesAtom,
+                                      importFilteredHosts.map((h) => h.index),
+                                      false
+                                    )
+                                    setDeselectedGroupItems(
+                                      importDeselectedSnippetIndexesAtom,
+                                      importFilteredSnippets.map((s) => s.index),
+                                      false
+                                    )
+                                  }}
+                                >
+                                  Bỏ chọn
+                                </Button>
+                              </Row>
+                            ) : null}
+                          </Row>
+
+                          {importSections.length > 0 ? (
+                            <Box maxHeight={220} scroll="y">
+                              <Stack gap="sm">
+                                {importSections.map((section) => {
+                                  const allChecked =
+                                    section.hosts.every(
+                                      (h) => !importDeselectedHostSet.has(h.index)
+                                    ) &&
+                                    section.snippets.every(
+                                      (s) => !importDeselectedSnippetSet.has(s.index)
+                                    )
+                                  return (
+                                    <Stack key={section.groupKey} gap="xs">
+                                      <Row justify="between" align="center" gap="xs">
+                                        <Text size="xs" weight="semibold">
+                                          {`${section.groupLabel} (${section.hosts.length} VPS · ${section.snippets.length} Snippet)`}
+                                        </Text>
+                                        <Button
+                                          size="xs"
+                                          variant="ghost"
+                                          disabled={isBusy}
+                                          onPress={() => {
+                                            setDeselectedGroupItems(
+                                              importDeselectedHostIndexesAtom,
+                                              section.hosts.map((h) => h.index),
+                                              !allChecked
+                                            )
+                                            setDeselectedGroupItems(
+                                              importDeselectedSnippetIndexesAtom,
+                                              section.snippets.map((s) => s.index),
+                                              !allChecked
+                                            )
+                                          }}
+                                        >
+                                          {allChecked ? 'Bỏ nhóm' : 'Chọn nhóm'}
+                                        </Button>
+                                      </Row>
+                                      {section.hosts.map((item) => (
+                                        <Checkbox
+                                          key={`imp_h_${item.index}`}
+                                          label={`[VPS] ${item.host.name} (${item.isDuplicate ? 'Trùng' : 'Mới'})`}
+                                          description={
+                                            item.matchedHostName
+                                              ? `${item.host.username}@${item.host.host}:${item.host.port} · Trùng: ${item.matchedHostName}`
+                                              : `${item.host.username}@${item.host.host}:${item.host.port}`
+                                          }
+                                          checked={!importDeselectedHostSet.has(item.index)}
+                                          disabled={isBusy}
+                                          onChange={(checked) =>
+                                            toggleDeselectedItem(
+                                              importDeselectedHostIndexesAtom,
+                                              item.index,
+                                              checked
+                                            )
+                                          }
+                                        />
+                                      ))}
+                                      {section.snippets.map((item) => (
+                                        <Checkbox
+                                          key={`imp_s_${item.index}`}
+                                          label={`[Snippet] ${item.snippet.name} (${item.isDuplicate ? 'Trùng' : 'Mới'})`}
+                                          description={
+                                            item.matchedSnippetName
+                                              ? `${truncateCommandPreview(item.snippet.command)} · Trùng: ${item.matchedSnippetName}`
+                                              : truncateCommandPreview(item.snippet.command)
+                                          }
+                                          checked={!importDeselectedSnippetSet.has(item.index)}
+                                          disabled={isBusy}
+                                          onChange={(checked) =>
+                                            toggleDeselectedItem(
+                                              importDeselectedSnippetIndexesAtom,
+                                              item.index,
+                                              checked
+                                            )
+                                          }
+                                        />
+                                      ))}
+                                    </Stack>
+                                  )
+                                })}
+                              </Stack>
+                            </Box>
+                          ) : null}
+
                           <Field label="Cách xử lý mục trùng">
                             <Select
                               label="Cách xử lý mục trùng"
@@ -1749,7 +2319,11 @@ export default function Panel() {
                               size="sm"
                               tone="accent"
                               icon="check"
-                              disabled={isBusy}
+                              disabled={
+                                isBusy ||
+                                (selectedImportHosts.length === 0 &&
+                                  selectedImportSnippets.length === 0)
+                              }
                               onPress={handleApplyImport}
                             >
                               Xác nhận nhập

@@ -36,6 +36,7 @@ import { applyImportMerge, parseAndPreviewImport } from './transfer'
 const STORAGE_HOSTS_KEY = 'vps.hosts.v1'
 const STORAGE_SNIPPETS_KEY = 'vps.snippets.v1'
 const STORAGE_WORKSPACE_ID_KEY = 'vps.selectedWorkspaceId.v1'
+const STORAGE_SESSIONS_KEY = 'vps.terminalSessions.v1'
 
 export type WorkerDeps = {
   detectSshBinary?: () => SshBinaryStatus
@@ -253,19 +254,62 @@ export function createWorker(deps: WorkerDeps = {}) {
   return Object.assign(
     function activate(orca: OrcaWorkerApi): void {
       let lastNotice: string | null = null
+      let sessionsHydrated = false
       const activeSessionsByHostId = new Map<string, { terminalId: string; workspaceId: string }[]>()
+
+      const ensureSessionsHydrated = async (): Promise<void> => {
+        if (sessionsHydrated) return
+        sessionsHydrated = true
+        const raw = await orca.storage.get(STORAGE_SESSIONS_KEY)
+        if (!Array.isArray(raw)) return
+        for (const item of raw) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as { hostId?: unknown; terminalId?: unknown; workspaceId?: unknown }
+          if (
+            typeof rec.hostId !== 'string' ||
+            typeof rec.terminalId !== 'string' ||
+            typeof rec.workspaceId !== 'string'
+          ) {
+            continue
+          }
+          const list = activeSessionsByHostId.get(rec.hostId) ?? []
+          if (!list.some((s) => s.terminalId === rec.terminalId)) {
+            list.push({ terminalId: rec.terminalId, workspaceId: rec.workspaceId })
+            activeSessionsByHostId.set(rec.hostId, list)
+          }
+        }
+      }
+
+      const persistActiveSessions = async (): Promise<void> => {
+        const serialized: { hostId: string; terminalId: string; workspaceId: string }[] = []
+        for (const [hostId, entries] of activeSessionsByHostId.entries()) {
+          for (const entry of entries) {
+            serialized.push({
+              hostId,
+              terminalId: entry.terminalId,
+              workspaceId: entry.workspaceId
+            })
+          }
+        }
+        await orca.storage.set(STORAGE_SESSIONS_KEY, serialized as unknown as JsonValue)
+      }
 
       const trackHandle = <T extends DisposableHandle>(handle: T): T => {
         activeHandles.add(handle)
         return handle
       }
 
-      const resolveWorkspacesAndTerminals = async (selectedWorkspaceId: string | null): Promise<{
+      const resolveWorkspacesAndTerminals = async (
+        selectedWorkspaceId: string | null,
+        storedHosts: readonly StoredVpsHost[]
+      ): Promise<{
         focusedWorkspaceId: string | null
         effectiveWorkspaceId: string | null
         workspaces: WorkspaceOption[]
         terminals: TerminalOption[]
       }> => {
+        await ensureSessionsHydrated()
+
         let focusedCtx: {
           workspaceId?: string
           terminals: { id: string; title?: string }[]
@@ -309,10 +353,13 @@ export function createWorker(deps: WorkerDeps = {}) {
         const effectiveWorkspaceId =
           selectedValid ?? focusedWorkspaceId ?? firstLocal ?? workspaces[0]?.id ?? null
 
-        let terminals: TerminalOption[] = []
-        const checkedWorkspaceTerminals = new Map<string, Set<string>>()
+        type RawWorkspaceTerminal = { id: string; title: string; workspaceId: string }
+        const checkedWorkspaceTerminals = new Map<string, RawWorkspaceTerminal[]>()
+        const liveSetByWorkspace = new Map<string, Set<string>>()
 
-        const listWorkspaceTerminals = async (workspaceId: string): Promise<TerminalOption[] | null> => {
+        const listWorkspaceTerminals = async (
+          workspaceId: string
+        ): Promise<RawWorkspaceTerminal[] | null> => {
           if (orca.host.has('terminal.list')) {
             try {
               const termRes = await orca.host.call('terminal.list', { workspaceId })
@@ -328,23 +375,23 @@ export function createWorker(deps: WorkerDeps = {}) {
           return null
         }
 
+        const recordListed = (wsId: string, list: RawWorkspaceTerminal[]): void => {
+          checkedWorkspaceTerminals.set(wsId, list)
+          liveSetByWorkspace.set(wsId, new Set(list.map((t) => t.id)))
+        }
+
         if (effectiveWorkspaceId) {
           const listed = await listWorkspaceTerminals(effectiveWorkspaceId)
           if (listed) {
-            terminals = listed
-            checkedWorkspaceTerminals.set(
-              effectiveWorkspaceId,
-              new Set(listed.map((t) => t.id))
-            )
+            recordListed(effectiveWorkspaceId, listed)
           } else if (focusedWorkspaceId === effectiveWorkspaceId && focusedCtx) {
-            terminals = focusedCtx.terminals.map((t) => ({
-              id: t.id,
-              title: t.title?.trim() || 'Terminal',
-              workspaceId: effectiveWorkspaceId
-            }))
-            checkedWorkspaceTerminals.set(
+            recordListed(
               effectiveWorkspaceId,
-              new Set(terminals.map((t) => t.id))
+              focusedCtx.terminals.map((t) => ({
+                id: t.id,
+                title: t.title?.trim() || 'Terminal',
+                workspaceId: effectiveWorkspaceId
+              }))
             )
           }
         }
@@ -353,7 +400,7 @@ export function createWorker(deps: WorkerDeps = {}) {
         const extraWorkspaceIds = new Set<string>()
         for (const entries of activeSessionsByHostId.values()) {
           for (const entry of entries) {
-            if (!checkedWorkspaceTerminals.has(entry.workspaceId)) {
+            if (!liveSetByWorkspace.has(entry.workspaceId)) {
               extraWorkspaceIds.add(entry.workspaceId)
             }
           }
@@ -361,29 +408,83 @@ export function createWorker(deps: WorkerDeps = {}) {
         for (const wsId of extraWorkspaceIds) {
           const listed = await listWorkspaceTerminals(wsId)
           if (listed) {
-            checkedWorkspaceTerminals.set(
-              wsId,
-              new Set(listed.map((t) => t.id))
-            )
+            recordListed(wsId, listed)
           } else if (focusedWorkspaceId === wsId && focusedCtx) {
-            checkedWorkspaceTerminals.set(
+            recordListed(
               wsId,
-              new Set(focusedCtx.terminals.map((t) => t.id))
+              focusedCtx.terminals.map((t) => ({
+                id: t.id,
+                title: t.title?.trim() || 'Terminal',
+                workspaceId: wsId
+              }))
             )
           }
         }
 
+        const hostById = new Map(storedHosts.map((h) => [h.id, h]))
+        let sessionsMutated = false
         for (const [hostId, entries] of activeSessionsByHostId.entries()) {
-          const remaining = entries.filter((entry) => {
-            const liveSet = checkedWorkspaceTerminals.get(entry.workspaceId)
-            return !liveSet || liveSet.has(entry.terminalId)
-          })
+          const remaining = hostById.has(hostId)
+            ? entries.filter((entry) => {
+                const liveSet = liveSetByWorkspace.get(entry.workspaceId)
+                return !liveSet || liveSet.has(entry.terminalId)
+              })
+            : []
+          if (remaining.length !== entries.length) sessionsMutated = true
           if (remaining.length > 0) {
             activeSessionsByHostId.set(hostId, remaining)
           } else {
             activeSessionsByHostId.delete(hostId)
           }
         }
+        if (sessionsMutated) {
+          await persistActiveSessions()
+        }
+
+        const hostIdByTerminalId = new Map<string, string>()
+        for (const [hostId, entries] of activeSessionsByHostId.entries()) {
+          for (const entry of entries) {
+            hostIdByTerminalId.set(entry.terminalId, hostId)
+          }
+        }
+
+        const seenIds = new Set<string>()
+        const collected: RawWorkspaceTerminal[] = []
+        if (effectiveWorkspaceId) {
+          for (const term of checkedWorkspaceTerminals.get(effectiveWorkspaceId) ?? []) {
+            if (!seenIds.has(term.id)) {
+              seenIds.add(term.id)
+              collected.push(term)
+            }
+          }
+        }
+        for (const wsId of extraWorkspaceIds) {
+          for (const term of checkedWorkspaceTerminals.get(wsId) ?? []) {
+            if (!seenIds.has(term.id) && hostIdByTerminalId.has(term.id)) {
+              seenIds.add(term.id)
+              collected.push(term)
+            }
+          }
+        }
+
+        const terminals: TerminalOption[] = collected.map((term) => {
+          const mappedHostId = hostIdByTerminalId.get(term.id) ?? null
+          const host = mappedHostId ? hostById.get(mappedHostId) ?? null : null
+          return {
+            id: term.id,
+            title: term.title,
+            workspaceId: term.workspaceId,
+            hostId: host?.id ?? null,
+            hostName: host?.name ?? null,
+            hostAddress: host ? `${host.username}@${host.host}:${host.port}` : null
+          }
+        })
+
+        // Show VPS-linked SSH sessions before generic local workspace terminals.
+        terminals.sort((a, b) => {
+          if (Boolean(a.hostId) !== Boolean(b.hostId)) return a.hostId ? -1 : 1
+          return 0
+        })
 
         return { focusedWorkspaceId, effectiveWorkspaceId, workspaces, terminals }
       }
@@ -404,7 +505,7 @@ export function createWorker(deps: WorkerDeps = {}) {
           secretsProtection = 'unknown'
         }
 
-        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId)
+        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId, storedHosts)
 
         const hosts: VpsHostSummary[] = await Promise.all(
           sortVpsList(storedHosts).map(async (h) => {
@@ -510,8 +611,12 @@ export function createWorker(deps: WorkerDeps = {}) {
       }
 
       const closeHostTerminals = async (hostId: string): Promise<number> => {
+        await ensureSessionsHydrated()
         const entries = activeSessionsByHostId.get(hostId) ?? []
         activeSessionsByHostId.delete(hostId)
+        if (entries.length > 0) {
+          await persistActiveSessions()
+        }
         let closedCount = 0
         for (const entry of entries) {
           if (!orca.host.has('terminal.close')) continue
@@ -727,7 +832,7 @@ export function createWorker(deps: WorkerDeps = {}) {
         }
 
         const selectedWorkspaceId = await readSelectedWorkspaceId(orca)
-        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId)
+        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId, stored)
         if (!wsData.effectiveWorkspaceId) {
           throw hostError(
             'unavailable',
@@ -776,6 +881,7 @@ export function createWorker(deps: WorkerDeps = {}) {
             ...existingSessions,
             { terminalId: created.terminalId, workspaceId: wsData.effectiveWorkspaceId }
           ])
+          await persistActiveSessions()
 
           if (orca.host.has('terminal.focus')) {
             try {
@@ -817,6 +923,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       })
 
       orca.panels.handle('vps.focusHostTerminal', async ({ id }) => {
+        await ensureSessionsHydrated()
         const entries = activeSessionsByHostId.get(id) ?? []
         const latest = entries[entries.length - 1]
         if (!latest || !orca.host.has('terminal.focus')) {
@@ -896,31 +1003,68 @@ export function createWorker(deps: WorkerDeps = {}) {
         }
       })
 
-      orca.panels.handle('vps.sendSnippet', async ({ id, terminalId, enter }) => {
+      orca.panels.handle('vps.sendSnippet', async ({ id, terminalId, terminalIds, enter }) => {
         const stored = await readStoredSnippets(orca)
         const snippet = stored.find((s) => s.id === id)
         if (!snippet) {
           throw hostError('invalid_params', 'Không tìm thấy Snippet cần gửi.')
         }
-        if (!terminalId.trim()) {
+        const rawIds =
+          Array.isArray(terminalIds) && terminalIds.length > 0
+            ? terminalIds
+            : terminalId
+              ? [terminalId]
+              : []
+        const targets = Array.from(new Set(rawIds.map((item) => item.trim()).filter(Boolean)))
+        if (targets.length === 0) {
           throw hostError(
             'invalid_params',
-            'Chưa có phiên Terminal nào đang mở. Hãy kết nối một VPS trước.'
+            'Chưa chọn phiên Terminal nào đang mở. Hãy kết nối một VPS và chọn Terminal đích.'
           )
         }
-        const res = await orca.host.call('terminal.sendText', {
-          terminalId,
-          text: snippet.command,
-          enter
-        })
-        if (orca.host.has('terminal.focus')) {
+
+        let sentCount = 0
+        let firstSentId: string | null = null
+        const failedTerminalIds: string[] = []
+        for (const targetId of targets) {
           try {
-            await orca.host.call('terminal.focus', { terminalId })
+            const res = await orca.host.call('terminal.sendText', {
+              terminalId: targetId,
+              text: snippet.command,
+              enter
+            })
+            if (res.accepted) {
+              sentCount += 1
+              if (!firstSentId) firstSentId = targetId
+            } else {
+              failedTerminalIds.push(targetId)
+            }
           } catch {
-            // Best-effort focus after sending command.
+            failedTerminalIds.push(targetId)
           }
         }
-        return { sent: res.accepted }
+
+        if (sentCount === 0) {
+          throw hostError(
+            'unavailable',
+            'Không gửi được lệnh tới Terminal đã chọn (phiên có thể đã đóng). Hãy bấm Làm mới.'
+          )
+        }
+
+        if (targets.length === 1 && firstSentId && orca.host.has('terminal.focus')) {
+          try {
+            await orca.host.call('terminal.focus', { terminalId: firstSentId })
+          } catch {
+            // Best-effort focus when sending to a single terminal.
+          }
+        }
+
+        return {
+          sent: sentCount > 0,
+          sentCount,
+          totalCount: targets.length,
+          failedTerminalIds
+        }
       })
 
       orca.panels.handle('vps.refreshTerminals', async () => syncUi())
@@ -964,7 +1108,12 @@ export function createWorker(deps: WorkerDeps = {}) {
 
       orca.panels.handle(
         'vps.applyImport',
-        async ({ rawJson, mode }: { rawJson: string; mode: ImportMergeMode }): Promise<ApplyImportResult> => {
+        async ({
+          rawJson,
+          mode,
+          selectedHostIndexes,
+          selectedSnippetIndexes
+        }): Promise<ApplyImportResult> => {
           const [hosts, snippets] = await Promise.all([
             readStoredHosts(orca),
             readStoredSnippets(orca)
@@ -973,7 +1122,11 @@ export function createWorker(deps: WorkerDeps = {}) {
           if (!preview.valid) {
             throw hostError('invalid_params', preview.error ?? 'Tệp nhập không hợp lệ.')
           }
-          const merged = applyImportMerge(preview, hosts, snippets, mode, { now })
+          const merged = applyImportMerge(preview, hosts, snippets, mode, {
+            now,
+            selectedHostIndexes,
+            selectedSnippetIndexes
+          })
           await Promise.all([
             orca.storage.set(STORAGE_HOSTS_KEY, merged.hosts as unknown as JsonValue),
             orca.storage.set(STORAGE_SNIPPETS_KEY, merged.snippets as unknown as JsonValue)

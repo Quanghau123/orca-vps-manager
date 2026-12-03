@@ -366,3 +366,101 @@ test('tracks opened SSH terminals per host and closes only that host terminals o
 
   await worker.deactivate()
 })
+
+test('enriches terminals with VPS identity across reload and sends snippet to multiple targets', async () => {
+  let seq = 0
+  const liveTerminals: { id: string; title: string }[] = []
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws_1',
+        branch: 'main',
+        displayName: 'Project',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws_1',
+            kind: 'worktree',
+            name: 'Project',
+            path: 'C:\\proj',
+            branch: 'main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'terminal.list': () => ({ terminals: liveTerminals, truncated: false }),
+      'terminal.create': () => {
+        const id = `term_${++seq}`
+        // Simulate remote SSH shell overwriting terminal title via OSC sequence.
+        liveTerminals.push({ id, title: `qc@ubuntu-${seq}: ~` })
+        return { terminalId: id }
+      },
+      'terminal.focus': { focused: true },
+      'terminal.sendText': { accepted: true }
+    }
+  })
+
+  const worker1 = await mountWorker(
+    { default: createWorker({ detectSshBinary: createFakeBinary }) },
+    { host }
+  )
+  const snapA = await worker1.request('vps.saveHost', {
+    name: 'MTC Local',
+    host: '192.168.10.37',
+    port: 22,
+    username: 'qc',
+    authMethod: 'password',
+    password: 'pwA'
+  })
+  const idA = snapA.hosts[0].id
+  const snapB = await worker1.request('vps.saveHost', {
+    name: 'Staging Node',
+    host: '10.0.2.15',
+    port: 2222,
+    username: 'deploy',
+    authMethod: 'password',
+    password: 'pwB'
+  })
+  const idB = snapB.hosts.find((h) => h.name === 'Staging Node')!.id
+
+  const connA = await worker1.request('vps.connect', { id: idA })
+  const connB = await worker1.request('vps.connect', { id: idB })
+  const snpSnap = await worker1.request('vps.saveSnippet', {
+    name: 'Disk Check',
+    command: 'df -h'
+  })
+  const snippetId = snpSnap.snippets[0].id
+  await worker1.deactivate()
+
+  // Simulate plugin reload / fresh worker hydrating persisted session mapping from host storage.
+  const worker2 = await mountWorker(
+    { default: createWorker({ detectSshBinary: createFakeBinary }) },
+    { host }
+  )
+  const snapAfterReload = await worker2.request('vps.refreshTerminals')
+  const termA = snapAfterReload.terminals.find((t) => t.id === connA.terminalId)
+  const termB = snapAfterReload.terminals.find((t) => t.id === connB.terminalId)
+  assert.equal(termA?.hostName, 'MTC Local')
+  assert.equal(termA?.hostAddress, 'qc@192.168.10.37:22')
+  assert.equal(termB?.hostName, 'Staging Node')
+  assert.equal(termB?.hostAddress, 'deploy@10.0.2.15:2222')
+
+  const sendRes = await worker2.request('vps.sendSnippet', {
+    id: snippetId,
+    terminalIds: [connA.terminalId, connB.terminalId],
+    enter: true
+  })
+  assert.equal(sendRes.sent, true)
+  assert.equal(sendRes.sentCount, 2)
+  assert.equal(sendRes.totalCount, 2)
+  assert.deepEqual(sendRes.failedTerminalIds, [])
+  assert.deepEqual(host.callsOf('terminal.sendText'), [
+    { terminalId: connA.terminalId, text: 'df -h', enter: true },
+    { terminalId: connB.terminalId, text: 'df -h', enter: true }
+  ])
+
+  await worker2.deactivate()
+})

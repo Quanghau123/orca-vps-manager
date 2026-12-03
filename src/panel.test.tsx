@@ -27,7 +27,16 @@ function baseSnapshot(overrides: Partial<VpsSnapshot> = {}): VpsSnapshot {
         focused: true
       }
     ],
-    terminals: [{ id: 'term_1', title: 'SSH: Prod Web', workspaceId: 'ws_1' }],
+    terminals: [
+      {
+        id: 'term_1',
+        title: 'SSH: Prod Web',
+        workspaceId: 'ws_1',
+        hostId: null,
+        hostName: null,
+        hostAddress: null
+      }
+    ],
     hosts: [],
     snippets: [],
     lastNotice: null,
@@ -145,7 +154,7 @@ test('creates VPS via key picker, validates invalid port, searches/filters, dupl
 })
 
 test('handles snippets paste vs dangerous command confirmation, clean export, and import merge', async () => {
-  const sentCalls: { id: string; terminalId: string; enter: boolean }[] = []
+  const sentCalls: { id: string; terminalId?: string; terminalIds?: string[]; enter: boolean }[] = []
   let savedFileData = ''
 
   const sampleHost: VpsHostSummary = {
@@ -211,12 +220,16 @@ test('handles snippets paste vs dangerous command confirmation, clean export, an
       'vps.getSnapshot': () => state,
       'vps.sendSnippet': (input) => {
         sentCalls.push(input)
-        return { sent: true }
+        const count = input.terminalIds?.length ?? (input.terminalId ? 1 : 0)
+        return { sent: true, sentCount: count, totalCount: count, failedTerminalIds: [] }
       },
       'vps.previewImport': ({ rawJson }) => parseAndPreviewImport(rawJson, state.hosts, state.snippets),
-      'vps.applyImport': ({ rawJson, mode }) => {
+      'vps.applyImport': ({ rawJson, mode, selectedHostIndexes, selectedSnippetIndexes }) => {
         const preview = parseAndPreviewImport(rawJson, state.hosts, state.snippets)
-        const merged = applyImportMerge(preview, state.hosts, state.snippets, mode)
+        const merged = applyImportMerge(preview, state.hosts, state.snippets, mode, {
+          selectedHostIndexes,
+          selectedSnippetIndexes
+        })
         state = baseSnapshot({
           hosts: merged.hosts.map((h) => ({
             ...h,
@@ -249,7 +262,7 @@ test('handles snippets paste vs dangerous command confirmation, clean export, an
   await view.select({ type: 'Tabs' }, 'snippets')
   const pasteButtons = view.findAll({ text: 'Dán vào Terminal' })
   await view.press(pasteButtons[0])
-  assert.deepEqual(sentCalls, [{ id: 'snp_1', terminalId: 'term_1', enter: false }])
+  assert.deepEqual(sentCalls, [{ id: 'snp_1', terminalIds: ['term_1'], enter: false }])
 
   // Dangerous snippet asks inline confirmation before sending enter: true
   const runButtons = view.findAll({ text: 'Chạy ngay' })
@@ -257,7 +270,7 @@ test('handles snippets paste vs dangerous command confirmation, clean export, an
   assert.equal(sentCalls.length, 1)
   assert.notEqual(view.find({ text: /Xác nhận chạy lệnh rủi ro/ }), null)
   await view.press({ text: 'Xác nhận chạy ngay' })
-  assert.deepEqual(sentCalls[1], { id: 'snp_2', terminalId: 'term_1', enter: true })
+  assert.deepEqual(sentCalls[1], { id: 'snp_2', terminalIds: ['term_1'], enter: true })
 
   // Switch to Export / Import tab
   await view.select({ type: 'Tabs' }, 'transfer')
@@ -339,6 +352,243 @@ test('shows connected badge and disconnects only the selected VPS when Ngắt k�
   assert.deepEqual(disconnectedIds, ['vps_a'])
   assert.equal(view.findAll({ text: 'Đang kết nối' }).length, 1)
   assert.equal(view.findAll({ text: 'Kết nối SSH' }).length, 1)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('displays VPS name on open terminals, filters them, and runs a snippet on multiple selected VPSs', async () => {
+  const sentCalls: { id: string; terminalIds?: string[]; enter: boolean }[] = []
+  const snippet: SnippetSummary = {
+    id: 'snp_check',
+    name: 'Kiểm tra RAM',
+    command: 'free -h',
+    group: 'Monitor',
+    tags: ['ram'],
+    description: 'Xem dung lượng RAM',
+    createdAt: 1000,
+    updatedAt: 1000,
+    isDangerous: false
+  }
+
+  const state = baseSnapshot({
+    terminals: [
+      {
+        id: 'term_prod',
+        title: 'C:\\Windows\\SYSTEM32\\cmd.exe - powershell -NoProfile -EncodedCommand JABlAG4AdgA6AFMAUwBI',
+        workspaceId: 'ws_1',
+        hostId: 'vps_prod',
+        hostName: 'MTC Local - 192.168.10.37',
+        hostAddress: 'qc@192.168.10.37:22'
+      },
+      {
+        id: 'term_staging',
+        title: 'ubuntu@ip-10-0-2-20: ~',
+        workspaceId: 'ws_1',
+        hostId: 'vps_staging',
+        hostName: 'Staging API',
+        hostAddress: 'ubuntu@10.0.2.20:2222'
+      }
+    ],
+    snippets: [snippet]
+  })
+
+  const host = mockHost({
+    requests: {
+      'vps.getSnapshot': () => state,
+      'vps.sendSnippet': (input) => {
+        sentCalls.push(input)
+        const count = input.terminalIds?.length ?? 0
+        return { sent: true, sentCount: count, totalCount: count, failedTerminalIds: [] }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'snippets')
+
+  // Shows exact VPS name cleanly without raw Windows EncodedCommand launcher title
+  assert.notEqual(view.find({ label: 'MTC Local - 192.168.10.37' }), null)
+  assert.notEqual(view.find({ label: 'Staging API' }), null)
+  assert.equal(view.find({ text: /EncodedCommand/ }), null)
+  assert.notEqual(view.find({ text: 'qc@192.168.10.37:22' }), null)
+
+  // Filter terminals by VPS name or IP
+  await view.type({ label: 'Tìm Terminal đích' }, '10.0.2.20')
+  assert.equal(view.find({ label: 'MTC Local - 192.168.10.37' }), null)
+  assert.notEqual(view.find({ label: 'Staging API' }), null)
+  await view.type({ label: 'Tìm Terminal đích' }, '', { replace: true })
+
+  // Select all open VPS terminals and execute snippet simultaneously
+  await view.press({ text: 'Chọn tất cả' })
+  await view.press({ text: 'Chạy ngay' })
+  assert.deepEqual(sentCalls, [
+    { id: 'snp_check', terminalIds: ['term_prod', 'term_staging'], enter: true }
+  ])
+  assert.notEqual(view.find({ text: /2\/2 Terminal đã chọn/ }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('allows cherry-picking individual VPS and Snippets inside groups for both Export and Import', async () => {
+  let savedJson = ''
+  const receivedImportPayloads: {
+    selectedHostIndexes?: number[]
+    selectedSnippetIndexes?: number[]
+  }[] = []
+
+  const hostProdA = makeHostSummary(
+    {
+      name: 'Prod API',
+      group: 'Production',
+      host: '10.0.1.10',
+      port: 22,
+      username: 'root',
+      authMethod: 'password',
+      password: 'pw1'
+    },
+    'vps_prod_a'
+  )
+  const hostProdB = makeHostSummary(
+    {
+      name: 'Prod Worker',
+      group: 'Production',
+      host: '10.0.1.11',
+      port: 22,
+      username: 'root',
+      authMethod: 'password',
+      password: 'pw2'
+    },
+    'vps_prod_b'
+  )
+  const snpProd: SnippetSummary = {
+    id: 'snp_prod_1',
+    name: 'Xem log',
+    command: 'tail -n 50 /var/log/syslog',
+    group: 'Production',
+    tags: ['log'],
+    description: '',
+    createdAt: 1000,
+    updatedAt: 1000,
+    isDangerous: false
+  }
+
+  let state = baseSnapshot({ hosts: [hostProdA, hostProdB], snippets: [snpProd] })
+  const host = mockHost({
+    results: {
+      'files.saveAs': ({ data }: { data: string }) => {
+        savedJson = data
+        return { status: 'saved' }
+      }
+    },
+    requests: {
+      'vps.getSnapshot': () => state,
+      'vps.previewImport': ({ rawJson }) => parseAndPreviewImport(rawJson, state.hosts, state.snippets),
+      'vps.applyImport': ({ rawJson, mode, selectedHostIndexes, selectedSnippetIndexes }) => {
+        receivedImportPayloads.push({ selectedHostIndexes, selectedSnippetIndexes })
+        const preview = parseAndPreviewImport(rawJson, state.hosts, state.snippets)
+        const merged = applyImportMerge(preview, state.hosts, state.snippets, mode, {
+          selectedHostIndexes,
+          selectedSnippetIndexes
+        })
+        state = baseSnapshot({
+          hosts: merged.hosts.map((h) => ({
+            ...h,
+            hasPassword: false,
+            hasPassphrase: false,
+            hasKeyText: false,
+            keyFileExists: false,
+            authReady: false,
+            authStatusLabel: 'Chưa có thông tin đăng nhập',
+            activeTerminalIds: []
+          })),
+          snippets: merged.snippets.map((s) => ({ ...s, isDangerous: false }))
+        })
+        return {
+          snapshot: state,
+          addedHosts: merged.addedHosts,
+          updatedHosts: merged.updatedHosts,
+          skippedHosts: merged.skippedHosts,
+          addedSnippets: merged.addedSnippets,
+          updatedSnippets: merged.updatedSnippets,
+          skippedSnippets: merged.skippedSnippets
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'transfer')
+
+  // Uncheck Prod Worker inside Production group before exporting
+  await view.toggle({ label: '[VPS] Prod Worker' })
+  assert.notEqual(view.find({ text: 'Đã chọn 1 VPS · 1 Snippet' }), null)
+  await view.press({ text: 'Xuất cấu hình (Không kèm mật khẩu)' })
+
+  const parsedExport = JSON.parse(savedJson) as {
+    hosts: { name: string }[]
+    snippets: { name: string }[]
+  }
+  assert.deepEqual(
+    parsedExport.hosts.map((h) => h.name),
+    ['Prod API']
+  )
+  assert.deepEqual(
+    parsedExport.snippets.map((s) => s.name),
+    ['Xem log']
+  )
+
+  // Preview import with 2 VPS and 1 Snippet in Team group, uncheck Team B, and apply
+  const importBundle = JSON.stringify({
+    version: 1,
+    exportedAt: 2000,
+    hosts: [
+      {
+        name: 'Team A',
+        group: 'Team',
+        tags: [],
+        host: '10.0.2.1',
+        port: 22,
+        username: 'ubuntu',
+        notes: ''
+      },
+      {
+        name: 'Team B',
+        group: 'Team',
+        tags: [],
+        host: '10.0.2.2',
+        port: 22,
+        username: 'ubuntu',
+        notes: ''
+      }
+    ],
+    snippets: [
+      {
+        name: 'Team Health',
+        command: 'uptime',
+        group: 'Team',
+        tags: [],
+        description: ''
+      }
+    ]
+  })
+  await view.type({ label: 'Nội dung JSON cấu hình' }, importBundle)
+  await view.press({ text: 'Xem trước dữ liệu nhập' })
+  assert.notEqual(view.find({ text: 'Sẽ nhập 2 VPS · 1 Snippet' }), null)
+
+  await view.toggle({ label: '[VPS] Team B (Mới)' })
+  assert.notEqual(view.find({ text: 'Sẽ nhập 1 VPS · 1 Snippet' }), null)
+  await view.press({ text: 'Xác nhận nhập' })
+  await view.settled()
+
+  assert.deepEqual(receivedImportPayloads, [
+    { selectedHostIndexes: [0], selectedSnippetIndexes: [0] }
+  ])
+  assert.notEqual(view.find({ label: 'Team A' }), null)
+  assert.equal(view.find({ label: 'Team B' }), null)
+
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

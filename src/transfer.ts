@@ -27,6 +27,8 @@ export type ApplyMergeOutput = {
 export type MergeDeps = {
   now?: () => number
   idGenerator?: (prefix: 'vps' | 'snp', seq: number) => string
+  selectedHostIndexes?: readonly number[]
+  selectedSnippetIndexes?: readonly number[]
 }
 
 function matchesGroupFilter(group: string, groupFilters?: readonly string[]): boolean {
@@ -271,7 +273,13 @@ export function applyImportMerge(
   let updatedSnippets = 0
   let skippedSnippets = 0
 
+  const selectedHostSet = deps.selectedHostIndexes ? new Set(deps.selectedHostIndexes) : null
+  const selectedSnippetSet = deps.selectedSnippetIndexes ? new Set(deps.selectedSnippetIndexes) : null
+
   for (const item of preview.hosts) {
+    if (selectedHostSet && !selectedHostSet.has(item.index)) {
+      continue
+    }
     if (!item.isDuplicate) {
       seq += 1
       nextHosts.push({
@@ -338,6 +346,9 @@ export function applyImportMerge(
   }
 
   for (const item of preview.snippets) {
+    if (selectedSnippetSet && !selectedSnippetSet.has(item.index)) {
+      continue
+    }
     if (!item.isDuplicate) {
       seq += 1
       nextSnippets.push({
