@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
+import { writeOsClipboard } from './clipboard'
 import type { StoredSnippet, StoredVpsHost } from './protocol'
-import { filterSnippets, hasDangerousCommand, validateSnippetInput, writeOsClipboard } from './snippets'
+import { filterSnippets, hasDangerousCommand, validateSnippetInput } from './snippets'
 import { applyImportMerge, buildCleanExportBundle, parseAndPreviewImport } from './transfer'
 
 const SAMPLE_HOST: StoredVpsHost = {

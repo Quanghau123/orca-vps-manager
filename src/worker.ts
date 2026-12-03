@@ -20,7 +20,8 @@ import {
   type VpsSnapshot,
   type WorkspaceOption
 } from './protocol'
-import { hasDangerousCommand, validateSnippetInput, writeOsClipboard } from './snippets'
+import { writeOsClipboard } from './clipboard'
+import { hasDangerousCommand, validateSnippetInput } from './snippets'
 import {
   buildSshLaunchCommand,
   createAskpassScript,
