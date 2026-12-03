@@ -30,6 +30,7 @@ export type VpsHostSummary = StoredVpsHost & {
   keyFileExists: boolean
   authReady: boolean
   authStatusLabel: AuthStatusLabel
+  activeTerminalIds: string[]
 }
 
 export type SaveVpsInput = {
@@ -347,6 +348,8 @@ declare module 'orca' {
     'vps.deleteHost': { input: { id: string }; output: VpsSnapshot }
     'vps.togglePin': { input: { id: string }; output: VpsSnapshot }
     'vps.connect': { input: { id: string }; output: { snapshot: VpsSnapshot; terminalId: string; warning?: string } }
+    'vps.disconnect': { input: { id: string }; output: { snapshot: VpsSnapshot; closedCount: number } }
+    'vps.focusHostTerminal': { input: { id: string }; output: { focused: boolean } }
     'vps.pickFile': { input: { kind: 'key' | 'json' }; output: { path: string | null } }
     'vps.saveSnippet': { input: SaveSnippetInput; output: VpsSnapshot }
     'vps.deleteSnippet': { input: { id: string }; output: VpsSnapshot }

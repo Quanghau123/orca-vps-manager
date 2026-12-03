@@ -274,3 +274,95 @@ test('sends snippets with enter=false vs enter=true, copies to clipboard, and pr
 
   await worker.deactivate()
 })
+
+test('tracks opened SSH terminals per host and closes only that host terminals on vps.disconnect', async () => {
+  let seq = 0
+  let liveTerminals: { id: string; title: string }[] = []
+  const closedIds: string[] = []
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws_1',
+        branch: 'main',
+        displayName: 'Project',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws_1',
+            kind: 'worktree',
+            name: 'Project',
+            path: 'C:\\proj',
+            branch: 'main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'terminal.list': () => ({ terminals: liveTerminals, truncated: false }),
+      'terminal.create': ({ title }: { title?: string }) => {
+        const id = `term_${++seq}`
+        liveTerminals.push({ id, title: title ?? 'Terminal' })
+        return { terminalId: id }
+      },
+      'terminal.focus': { focused: true },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        closedIds.push(terminalId)
+        liveTerminals = liveTerminals.filter((t) => t.id !== terminalId)
+        return { closed: true }
+      }
+    }
+  })
+
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        detectSshBinary: createFakeBinary
+      })
+    },
+    { host }
+  )
+
+  const snapA = await worker.request('vps.saveHost', {
+    name: 'VPS A',
+    host: '10.0.0.1',
+    port: 22,
+    username: 'root',
+    authMethod: 'password',
+    password: 'pwA'
+  })
+  const idA = snapA.hosts[0].id
+
+  const snapB = await worker.request('vps.saveHost', {
+    name: 'VPS B',
+    host: '10.0.0.2',
+    port: 22,
+    username: 'root',
+    authMethod: 'password',
+    password: 'pwB'
+  })
+  const idB = snapB.hosts.find((h) => h.name === 'VPS B')!.id
+
+  const connA = await worker.request('vps.connect', { id: idA })
+  const connB = await worker.request('vps.connect', { id: idB })
+  assert.deepEqual(
+    connB.snapshot.hosts.find((h) => h.id === idA)?.activeTerminalIds,
+    [connA.terminalId]
+  )
+  assert.deepEqual(
+    connB.snapshot.hosts.find((h) => h.id === idB)?.activeTerminalIds,
+    [connB.terminalId]
+  )
+
+  const discA = await worker.request('vps.disconnect', { id: idA })
+  assert.equal(discA.closedCount, 1)
+  assert.deepEqual(closedIds, [connA.terminalId])
+  assert.deepEqual(discA.snapshot.hosts.find((h) => h.id === idA)?.activeTerminalIds, [])
+  assert.deepEqual(
+    discA.snapshot.hosts.find((h) => h.id === idB)?.activeTerminalIds,
+    [connB.terminalId]
+  )
+
+  await worker.deactivate()
+})

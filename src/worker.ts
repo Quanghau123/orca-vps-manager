@@ -253,6 +253,7 @@ export function createWorker(deps: WorkerDeps = {}) {
   return Object.assign(
     function activate(orca: OrcaWorkerApi): void {
       let lastNotice: string | null = null
+      const activeSessionsByHostId = new Map<string, { terminalId: string; workspaceId: string }[]>()
 
       const trackHandle = <T extends DisposableHandle>(handle: T): T => {
         activeHandles.add(handle)
@@ -309,27 +310,78 @@ export function createWorker(deps: WorkerDeps = {}) {
           selectedValid ?? focusedWorkspaceId ?? firstLocal ?? workspaces[0]?.id ?? null
 
         let terminals: TerminalOption[] = []
-        if (effectiveWorkspaceId) {
+        const checkedWorkspaceTerminals = new Map<string, Set<string>>()
+
+        const listWorkspaceTerminals = async (workspaceId: string): Promise<TerminalOption[] | null> => {
           if (orca.host.has('terminal.list')) {
             try {
-              const termRes = await orca.host.call('terminal.list', {
-                workspaceId: effectiveWorkspaceId
-              })
-              terminals = termRes.terminals.map((t) => ({
+              const termRes = await orca.host.call('terminal.list', { workspaceId })
+              return termRes.terminals.map((t) => ({
                 id: t.id,
                 title: t.title?.trim() || 'Terminal',
-                workspaceId: effectiveWorkspaceId
+                workspaceId
               }))
             } catch {
-              // Fall through to focused workspace terminals if available.
+              return null
             }
           }
-          if (terminals.length === 0 && focusedWorkspaceId === effectiveWorkspaceId && focusedCtx) {
+          return null
+        }
+
+        if (effectiveWorkspaceId) {
+          const listed = await listWorkspaceTerminals(effectiveWorkspaceId)
+          if (listed) {
+            terminals = listed
+            checkedWorkspaceTerminals.set(
+              effectiveWorkspaceId,
+              new Set(listed.map((t) => t.id))
+            )
+          } else if (focusedWorkspaceId === effectiveWorkspaceId && focusedCtx) {
             terminals = focusedCtx.terminals.map((t) => ({
               id: t.id,
               title: t.title?.trim() || 'Terminal',
               workspaceId: effectiveWorkspaceId
             }))
+            checkedWorkspaceTerminals.set(
+              effectiveWorkspaceId,
+              new Set(terminals.map((t) => t.id))
+            )
+          }
+        }
+
+        // Prune closed terminals across any workspaces where this plugin opened SSH sessions.
+        const extraWorkspaceIds = new Set<string>()
+        for (const entries of activeSessionsByHostId.values()) {
+          for (const entry of entries) {
+            if (!checkedWorkspaceTerminals.has(entry.workspaceId)) {
+              extraWorkspaceIds.add(entry.workspaceId)
+            }
+          }
+        }
+        for (const wsId of extraWorkspaceIds) {
+          const listed = await listWorkspaceTerminals(wsId)
+          if (listed) {
+            checkedWorkspaceTerminals.set(
+              wsId,
+              new Set(listed.map((t) => t.id))
+            )
+          } else if (focusedWorkspaceId === wsId && focusedCtx) {
+            checkedWorkspaceTerminals.set(
+              wsId,
+              new Set(focusedCtx.terminals.map((t) => t.id))
+            )
+          }
+        }
+
+        for (const [hostId, entries] of activeSessionsByHostId.entries()) {
+          const remaining = entries.filter((entry) => {
+            const liveSet = checkedWorkspaceTerminals.get(entry.workspaceId)
+            return !liveSet || liveSet.has(entry.terminalId)
+          })
+          if (remaining.length > 0) {
+            activeSessionsByHostId.set(hostId, remaining)
+          } else {
+            activeSessionsByHostId.delete(hostId)
           }
         }
 
@@ -387,7 +439,8 @@ export function createWorker(deps: WorkerDeps = {}) {
               hasKeyText,
               keyFileExists,
               authReady,
-              authStatusLabel
+              authStatusLabel,
+              activeTerminalIds: (activeSessionsByHostId.get(h.id) ?? []).map((s) => s.terminalId)
             }
           })
         )
@@ -414,22 +467,27 @@ export function createWorker(deps: WorkerDeps = {}) {
       const updateStatusBar = async (snapshot: VpsSnapshot): Promise<void> => {
         const total = snapshot.hosts.length
         const ready = snapshot.hosts.filter((h) => h.authReady).length
+        const connectedCount = snapshot.hosts.filter((h) => h.activeTerminalIds.length > 0).length
         const tone = !snapshot.ssh.available
           ? 'warning'
-          : total === 0
-            ? 'neutral'
-            : ready === total
-              ? 'success'
-              : 'accent'
-        const text = snapshot.ssh.available
-          ? `VPS: ${total} máy chủ`
-          : 'VPS: Thiếu SSH CLI'
+          : connectedCount > 0
+            ? 'success'
+            : total === 0
+              ? 'neutral'
+              : ready === total
+                ? 'accent'
+                : 'neutral'
+        const text = !snapshot.ssh.available
+          ? 'VPS: Thiếu SSH CLI'
+          : connectedCount > 0
+            ? `VPS: ${connectedCount} đang mở`
+            : `VPS: ${total} máy chủ`
         try {
           await orca.host.call('statusBar.update', {
             id: 'vps-status',
             text,
             tone,
-            tooltip: `VPS Manager — ${ready}/${total} VPS sẵn sàng kết nối`
+            tooltip: `VPS Manager — ${connectedCount} đang mở · ${ready}/${total} VPS sẵn sàng`
           })
         } catch {
           // Status bar may be absent in non-desktop test hosts.
@@ -449,6 +507,22 @@ export function createWorker(deps: WorkerDeps = {}) {
           orca.secrets.delete(secretKey(id, 'passphrase')),
           orca.secrets.delete(secretKey(id, 'keyText'))
         ])
+      }
+
+      const closeHostTerminals = async (hostId: string): Promise<number> => {
+        const entries = activeSessionsByHostId.get(hostId) ?? []
+        activeSessionsByHostId.delete(hostId)
+        let closedCount = 0
+        for (const entry of entries) {
+          if (!orca.host.has('terminal.close')) continue
+          try {
+            const res = await orca.host.call('terminal.close', { terminalId: entry.terminalId })
+            if (res.closed) closedCount += 1
+          } catch {
+            // Terminal may already be closed manually by user.
+          }
+        }
+        return closedCount
       }
 
       orca.panels.handle('vps.getSnapshot', async () => syncUi())
@@ -578,6 +652,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       })
 
       orca.panels.handle('vps.deleteHost', async ({ id }) => {
+        await closeHostTerminals(id)
         const stored = await readStoredHosts(orca)
         const target = stored.find((h) => h.id === id)
         const remaining = stored.filter((h) => h.id !== id)
@@ -696,6 +771,12 @@ export function createWorker(deps: WorkerDeps = {}) {
             command
           })
 
+          const existingSessions = activeSessionsByHostId.get(host.id) ?? []
+          activeSessionsByHostId.set(host.id, [
+            ...existingSessions,
+            { terminalId: created.terminalId, workspaceId: wsData.effectiveWorkspaceId }
+          ])
+
           if (orca.host.has('terminal.focus')) {
             try {
               await orca.host.call('terminal.focus', { terminalId: created.terminalId })
@@ -717,6 +798,35 @@ export function createWorker(deps: WorkerDeps = {}) {
             }
           }
           throw err
+        }
+      })
+
+      orca.panels.handle('vps.disconnect', async ({ id }) => {
+        const stored = await readStoredHosts(orca)
+        const host = stored.find((h) => h.id === id)
+        if (!host) {
+          throw hostError('invalid_params', 'Không tìm thấy VPS được chọn.')
+        }
+        const closedCount = await closeHostTerminals(id)
+        lastNotice =
+          closedCount > 0
+            ? `Đã ngắt kết nối VPS "${host.name}" (đã đóng ${closedCount} phiên Terminal).`
+            : `VPS "${host.name}" hiện không có phiên SSH nào đang mở.`
+        const snapshot = await syncUi()
+        return { snapshot, closedCount }
+      })
+
+      orca.panels.handle('vps.focusHostTerminal', async ({ id }) => {
+        const entries = activeSessionsByHostId.get(id) ?? []
+        const latest = entries[entries.length - 1]
+        if (!latest || !orca.host.has('terminal.focus')) {
+          return { focused: false }
+        }
+        try {
+          const res = await orca.host.call('terminal.focus', { terminalId: latest.terminalId })
+          return { focused: res.focused }
+        } catch {
+          return { focused: false }
         }
       })
 

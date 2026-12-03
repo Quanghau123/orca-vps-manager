@@ -55,7 +55,8 @@ function makeHostSummary(input: SaveVpsInput, id = 'vps_1'): VpsHostSummary {
     hasKeyText: Boolean(input.keyText),
     keyFileExists: input.authMethod === 'key_file' && Boolean(input.keyPath),
     authReady: input.authMethod !== 'none',
-    authStatusLabel: input.authMethod === 'none' ? 'Chưa có thông tin đăng nhập' : 'Sẵn sàng'
+    authStatusLabel: input.authMethod === 'none' ? 'Chưa có thông tin đăng nhập' : 'Sẵn sàng',
+    activeTerminalIds: []
   }
 }
 
@@ -85,7 +86,8 @@ test('creates VPS via key picker, validates invalid port, searches/filters, dupl
           authMethod: 'none',
           keyPath: null,
           authReady: false,
-          authStatusLabel: 'Chưa có thông tin đăng nhập'
+          authStatusLabel: 'Chưa có thông tin đăng nhập',
+          activeTerminalIds: []
         }
         state = baseSnapshot({ hosts: [...state.hosts, clone] })
         return state
@@ -165,7 +167,8 @@ test('handles snippets paste vs dangerous command confirmation, clean export, an
     hasKeyText: false,
     keyFileExists: false,
     authReady: true,
-    authStatusLabel: 'Sẵn sàng'
+    authStatusLabel: 'Sẵn sàng',
+    activeTerminalIds: []
   }
 
   const safeSnippet: SnippetSummary = {
@@ -222,7 +225,8 @@ test('handles snippets paste vs dangerous command confirmation, clean export, an
             hasKeyText: false,
             keyFileExists: false,
             authReady: h.id === 'vps_1',
-            authStatusLabel: h.id === 'vps_1' ? 'Sẵn sàng' : 'Chưa có thông tin đăng nhập'
+            authStatusLabel: h.id === 'vps_1' ? 'Sẵn sàng' : 'Chưa có thông tin đăng nhập',
+            activeTerminalIds: []
           })),
           snippets: state.snippets
         })
@@ -288,6 +292,53 @@ test('handles snippets paste vs dangerous command confirmation, clean export, an
 
   assert.notEqual(view.find({ label: 'Team Staging 02' }), null)
   assert.notEqual(view.find({ text: 'Chưa có thông tin đăng nhập' }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('shows connected badge and disconnects only the selected VPS when Ngắt kết nối is pressed', async () => {
+  const hostA = {
+    ...makeHostSummary(
+      { name: 'VPS A', host: '10.0.0.1', port: 22, username: 'root', authMethod: 'password', password: 'pw' },
+      'vps_a'
+    ),
+    activeTerminalIds: ['term_a']
+  }
+  const hostB = {
+    ...makeHostSummary(
+      { name: 'VPS B', host: '10.0.0.2', port: 22, username: 'root', authMethod: 'password', password: 'pw' },
+      'vps_b'
+    ),
+    activeTerminalIds: ['term_b']
+  }
+  let state = baseSnapshot({ hosts: [hostA, hostB] })
+  const disconnectedIds: string[] = []
+
+  const host = mockHost({
+    requests: {
+      'vps.getSnapshot': () => state,
+      'vps.disconnect': ({ id }) => {
+        disconnectedIds.push(id)
+        state = baseSnapshot({
+          hosts: state.hosts.map((h) => (h.id === id ? { ...h, activeTerminalIds: [] } : h)),
+          lastNotice: `Đã ngắt kết nối VPS "${id}".`
+        })
+        return { snapshot: state, closedCount: 1 }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.equal(view.findAll({ text: 'Đang kết nối' }).length, 2)
+  assert.equal(view.findAll({ text: 'Ngắt kết nối' }).length, 2)
+
+  await view.press(view.findAll({ text: 'Ngắt kết nối' })[0])
+  await view.settled()
+
+  assert.deepEqual(disconnectedIds, ['vps_a'])
+  assert.equal(view.findAll({ text: 'Đang kết nối' }).length, 1)
+  assert.equal(view.findAll({ text: 'Kết nối SSH' }).length, 1)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

@@ -292,6 +292,40 @@ async function connectHost(item: VpsHostSummary): Promise<void> {
   }
 }
 
+async function disconnectHost(item: VpsHostSummary): Promise<void> {
+  if (read(busyAtom)) return
+  set(busyAtom, true)
+  try {
+    const res = await plugin.request('vps.disconnect', { id: item.id })
+    applySnapshot(res.snapshot)
+    setBanner(
+      res.closedCount > 0 ? 'accent' : 'warning',
+      res.snapshot.lastNotice ?? `Đã ngắt kết nối VPS "${item.name}".`
+    )
+  } catch (err) {
+    setBanner('danger', getErrorMessage(err))
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function focusHostTerminal(item: VpsHostSummary): Promise<void> {
+  if (read(busyAtom)) return
+  set(busyAtom, true)
+  try {
+    const res = await plugin.request('vps.focusHostTerminal', { id: item.id })
+    if (!res.focused) {
+      const next = await plugin.request('vps.refreshTerminals')
+      applySnapshot(next)
+      setBanner('warning', `Phiên Terminal của "${item.name}" đã đóng.`)
+    }
+  } catch (err) {
+    setBanner('danger', getErrorMessage(err))
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
 async function togglePinHost(id: string): Promise<void> {
   if (read(busyAtom)) return
   set(busyAtom, true)
@@ -1195,6 +1229,8 @@ export default function Panel() {
               {filteredHosts.map((item) => {
                 const authBadge = hostAuthBadge(item)
                 const confirmDelete = read(confirmDeleteHostIdAtom) === item.id
+                const activeIds = item.activeTerminalIds ?? []
+                const isConnected = activeIds.length > 0
                 return (
                   <Card
                     key={item.id}
@@ -1203,6 +1239,11 @@ export default function Panel() {
                   >
                     <Stack gap="xs">
                       <Row gap="xs" wrap>
+                        {isConnected ? (
+                          <Badge tone="success">
+                            {activeIds.length > 1 ? `Đang mở (${activeIds.length} phiên)` : 'Đang kết nối'}
+                          </Badge>
+                        ) : null}
                         <Badge tone={authBadge.tone}>{authBadge.label}</Badge>
                         {item.pinned ? <Badge tone="accent">Đã ghim</Badge> : null}
                         {item.tags.map((tag) => (
@@ -1246,15 +1287,48 @@ export default function Panel() {
                       ) : null}
 
                       <Row gap="xs" wrap align="center">
-                        <Button
-                          size="xs"
-                          tone="accent"
-                          icon="play"
-                          disabled={isBusy || !snap.ssh.available}
-                          onPress={() => connectHost(item)}
-                        >
-                          Kết nối SSH
-                        </Button>
+                        {isConnected ? (
+                          <>
+                            <Button
+                              size="xs"
+                              tone="accent"
+                              icon="terminal"
+                              disabled={isBusy}
+                              onPress={() => focusHostTerminal(item)}
+                            >
+                              Mở tab
+                            </Button>
+                            <Button
+                              size="xs"
+                              tone="danger"
+                              variant="outline"
+                              icon="stop"
+                              disabled={isBusy}
+                              onPress={() => disconnectHost(item)}
+                            >
+                              Ngắt kết nối
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              icon="play"
+                              disabled={isBusy || !snap.ssh.available}
+                              onPress={() => connectHost(item)}
+                            >
+                              Mở thêm
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            size="xs"
+                            tone="accent"
+                            icon="play"
+                            disabled={isBusy || !snap.ssh.available}
+                            onPress={() => connectHost(item)}
+                          >
+                            Kết nối SSH
+                          </Button>
+                        )}
                         {!item.authReady ? (
                           <Button
                             size="xs"
