@@ -704,12 +704,9 @@ export function createWorker(deps: WorkerDeps = {}) {
             }
           }
 
-          const warning = askpassScriptPath
-            ? 'Nếu đây là lần đầu kết nối và bạn xác nhận fingerprint lâu hơn 30 giây, hãy bấm Kết nối lại.'
-            : undefined
           lastNotice = `Đã mở kết nối SSH tới "${host.name}" (${host.username}@${host.host}:${host.port}).`
           const snapshot = await syncUi()
-          return { snapshot, terminalId: created.terminalId, ...(warning ? { warning } : {}) }
+          return { snapshot, terminalId: created.terminalId }
         } catch (err) {
           for (const h of localHandles) {
             activeHandles.delete(h)

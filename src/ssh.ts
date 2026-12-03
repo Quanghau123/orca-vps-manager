@@ -385,7 +385,7 @@ export function buildSshArgs(params: Omit<SshLaunchParams, 'sshBinaryPath' | 'as
     throw new Error('Cổng (Port) phải nằm trong khoảng 1–65535.')
   }
 
-  const args: string[] = ['-p', String(params.port)]
+  const args: string[] = ['-o', 'StrictHostKeyChecking=accept-new', '-p', String(params.port)]
   if (params.authMethod === 'key_file' || params.authMethod === 'key_text') {
     const keyPath = params.keyPath?.trim()
     if (!keyPath) {
@@ -393,7 +393,7 @@ export function buildSshArgs(params: Omit<SshLaunchParams, 'sshBinaryPath' | 'as
     }
     args.push('-i', keyPath, '-o', 'IdentitiesOnly=yes')
   } else if (params.authMethod === 'password') {
-    args.push('-o', 'PubkeyAuthentication=no')
+    args.push('-o', 'PubkeyAuthentication=no', '-o', 'NumberOfPasswordPrompts=1')
   }
 
   args.push(`${username}@${host}`)

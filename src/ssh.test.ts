@@ -115,7 +115,8 @@ test('buildSshLaunchCommand constructs safe commands for win32, darwin, linux an
   const decoded = Buffer.from(b64, 'base64').toString('utf16le')
   assert.equal(decoded.includes('$env:SSH_ASKPASS_REQUIRE = \'force\''), true)
   assert.equal(decoded.includes('$env:DISPLAY = \'orca:0\''), true)
-  assert.equal(decoded.includes("'-o' 'PubkeyAuthentication=no'"), true)
+  assert.equal(decoded.includes("'-o' 'StrictHostKeyChecking=accept-new'"), true)
+  assert.equal(decoded.includes("'-o' 'PubkeyAuthentication=no' '-o' 'NumberOfPasswordPrompts=1'"), true)
   assert.equal(decoded.includes('\'deploy@10.10.0.5\''), true)
 
   const linuxCmd = buildSshLaunchCommand({

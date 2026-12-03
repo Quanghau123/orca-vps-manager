@@ -107,6 +107,13 @@ test('E2E: buildSshLaunchCommand executes real ssh binary wrapper cleanly across
       process.env
     )
     assert.match(stderr, /OpenSSH/)
+    const { stdout: resolvedCfg } = await execFileAsync(
+      ssh.path!,
+      ['-G', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'NumberOfPasswordPrompts=1', 'e2euser@127.0.0.1'],
+      process.env
+    )
+    assert.match(resolvedCfg, /stricthostkeychecking accept-new/)
+    assert.match(resolvedCfg, /numberofpasswordprompts 1/)
   } else {
     const { stderr } = await execFileAsync(ssh.path!, ['-V'], process.env)
     assert.match(stderr, /OpenSSH/)
