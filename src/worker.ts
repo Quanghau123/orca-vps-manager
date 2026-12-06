@@ -776,21 +776,11 @@ export function createWorker(deps: WorkerDeps = {}) {
         return syncUi()
       })
 
-      orca.panels.handle('vps.connect', async ({ id }) => {
-        const ssh = detectSsh()
-        if (!ssh.available || !ssh.path) {
-          throw hostError(
-            'unavailable',
-            `Chưa tìm thấy SSH CLI trên máy. Hãy cài đặt: ${ssh.installHints.primary.command}`
-          )
-        }
-
-        const stored = await readStoredHosts(orca)
-        const host = stored.find((h) => h.id === id)
-        if (!host) {
-          throw hostError('invalid_params', 'Không tìm thấy VPS được chọn.')
-        }
-
+      async function resolveHostCredentials(host: StoredVpsHost): Promise<{
+        effectiveKeyPath: string | null
+        secretForAskpass: string | null
+        tempKeyTextToWrite: string | null
+      }> {
         if (host.authMethod === 'none') {
           throw hostError(
             'invalid_params',
@@ -831,14 +821,23 @@ export function createWorker(deps: WorkerDeps = {}) {
           secretForAskpass = password
         }
 
-        const selectedWorkspaceId = await readSelectedWorkspaceId(orca)
-        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId, stored)
-        if (!wsData.effectiveWorkspaceId) {
-          throw hostError(
-            'unavailable',
-            'Chưa có Workspace nào đang mở trong Orca. Hãy mở một thư mục hoặc dự án trên Orca rồi thử lại.'
-          )
+        return { effectiveKeyPath, secretForAskpass, tempKeyTextToWrite }
+      }
+
+      async function connectSingleHost(
+        host: StoredVpsHost,
+        sshPath: string,
+        effectiveWorkspaceId: string,
+        focusTerminal: boolean,
+        preResolvedCreds?: {
+          effectiveKeyPath: string | null
+          secretForAskpass: string | null
+          tempKeyTextToWrite: string | null
         }
+      ): Promise<string> {
+        const { effectiveKeyPath: baseKeyPath, secretForAskpass, tempKeyTextToWrite } =
+          preResolvedCreds ?? (await resolveHostCredentials(host))
+        let effectiveKeyPath = baseKeyPath
 
         const localHandles: DisposableHandle[] = []
         let askpassScriptPath: string | null = null
@@ -860,7 +859,7 @@ export function createWorker(deps: WorkerDeps = {}) {
           }
 
           const command = buildSshLaunchCommand({
-            sshBinaryPath: ssh.path,
+            sshBinaryPath: sshPath,
             host: host.host,
             port: host.port,
             username: host.username,
@@ -871,7 +870,7 @@ export function createWorker(deps: WorkerDeps = {}) {
           })
 
           const created = await orca.host.call('terminal.create', {
-            workspaceId: wsData.effectiveWorkspaceId,
+            workspaceId: effectiveWorkspaceId,
             title: `SSH: ${host.name}`,
             command
           })
@@ -879,11 +878,11 @@ export function createWorker(deps: WorkerDeps = {}) {
           const existingSessions = activeSessionsByHostId.get(host.id) ?? []
           activeSessionsByHostId.set(host.id, [
             ...existingSessions,
-            { terminalId: created.terminalId, workspaceId: wsData.effectiveWorkspaceId }
+            { terminalId: created.terminalId, workspaceId: effectiveWorkspaceId }
           ])
           await persistActiveSessions()
 
-          if (orca.host.has('terminal.focus')) {
+          if (focusTerminal && orca.host.has('terminal.focus')) {
             try {
               await orca.host.call('terminal.focus', { terminalId: created.terminalId })
             } catch {
@@ -891,9 +890,7 @@ export function createWorker(deps: WorkerDeps = {}) {
             }
           }
 
-          lastNotice = `Đã mở kết nối SSH tới "${host.name}" (${host.username}@${host.host}:${host.port}).`
-          const snapshot = await syncUi()
-          return { snapshot, terminalId: created.terminalId }
+          return created.terminalId
         } catch (err) {
           for (const h of localHandles) {
             activeHandles.delete(h)
@@ -905,6 +902,85 @@ export function createWorker(deps: WorkerDeps = {}) {
           }
           throw err
         }
+      }
+
+      async function resolveConnectEnv(stored: StoredVpsHost[]): Promise<{ sshPath: string; workspaceId: string }> {
+        const ssh = detectSsh()
+        if (!ssh.available || !ssh.path) {
+          throw hostError(
+            'unavailable',
+            `Chưa tìm thấy SSH CLI trên máy. Hãy cài đặt: ${ssh.installHints.primary.command}`
+          )
+        }
+        const selectedWorkspaceId = await readSelectedWorkspaceId(orca)
+        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId, stored)
+        if (!wsData.effectiveWorkspaceId) {
+          throw hostError(
+            'unavailable',
+            'Chưa có Workspace nào đang mở trong Orca. Hãy mở một thư mục hoặc dự án trên Orca rồi thử lại.'
+          )
+        }
+        return { sshPath: ssh.path, workspaceId: wsData.effectiveWorkspaceId }
+      }
+
+      orca.panels.handle('vps.connect', async ({ id }) => {
+        const ssh = detectSsh()
+        if (!ssh.available || !ssh.path) {
+          throw hostError(
+            'unavailable',
+            `Chưa tìm thấy SSH CLI trên máy. Hãy cài đặt: ${ssh.installHints.primary.command}`
+          )
+        }
+        const stored = await readStoredHosts(orca)
+        const host = stored.find((h) => h.id === id)
+        if (!host) {
+          throw hostError('invalid_params', 'Không tìm thấy VPS được chọn.')
+        }
+        const creds = await resolveHostCredentials(host)
+        const { sshPath, workspaceId } = await resolveConnectEnv(stored)
+        const terminalId = await connectSingleHost(host, sshPath, workspaceId, true, creds)
+        lastNotice = `Đã mở kết nối SSH tới "${host.name}" (${host.username}@${host.host}:${host.port}).`
+        const snapshot = await syncUi()
+        return { snapshot, terminalId }
+      })
+
+      orca.panels.handle('vps.connectBatch', async ({ ids }) => {
+        const uniqueIds = Array.from(new Set(ids)).filter((id) => typeof id === 'string' && id.length > 0)
+        if (uniqueIds.length === 0) {
+          throw hostError('invalid_params', 'Hãy chọn ít nhất một VPS để kết nối.')
+        }
+        const stored = await readStoredHosts(orca)
+        const { sshPath, workspaceId } = await resolveConnectEnv(stored)
+        const hostMap = new Map(stored.map((h) => [h.id, h]))
+
+        const connectedIds: string[] = []
+        const failed: { id: string; name: string; error: string }[] = []
+
+        for (let i = 0; i < uniqueIds.length; i += 1) {
+          const id = uniqueIds[i]
+          const host = hostMap.get(id)
+          if (!host) {
+            failed.push({ id, name: id, error: 'Không tìm thấy VPS.' })
+            continue
+          }
+          try {
+            await connectSingleHost(host, sshPath, workspaceId, i === 0)
+            connectedIds.push(id)
+          } catch (err) {
+            failed.push({
+              id,
+              name: host.name,
+              error: err instanceof Error ? err.message : String(err)
+            })
+          }
+        }
+
+        lastNotice =
+          failed.length === 0
+            ? `Đã mở kết nối SSH tới ${connectedIds.length} VPS đã chọn.`
+            : `Đã mở ${connectedIds.length}/${uniqueIds.length} VPS; ${failed.length} VPS lỗi (${failed[0].name}: ${failed[0].error}).`
+        const snapshot = await syncUi()
+        return { snapshot, connectedIds, failed }
       })
 
       orca.panels.handle('vps.disconnect', async ({ id }) => {
@@ -920,6 +996,33 @@ export function createWorker(deps: WorkerDeps = {}) {
             : `VPS "${host.name}" hiện không có phiên SSH nào đang mở.`
         const snapshot = await syncUi()
         return { snapshot, closedCount }
+      })
+
+      orca.panels.handle('vps.disconnectBatch', async ({ ids }) => {
+        const uniqueIds = Array.from(new Set(ids)).filter((id) => typeof id === 'string' && id.length > 0)
+        if (uniqueIds.length === 0) {
+          throw hostError('invalid_params', 'Hãy chọn ít nhất một VPS để ngắt kết nối.')
+        }
+        const stored = await readStoredHosts(orca)
+        const hostSet = new Set(stored.map((h) => h.id))
+        let totalClosed = 0
+        const disconnectedIds: string[] = []
+
+        for (const id of uniqueIds) {
+          if (!hostSet.has(id)) continue
+          const closed = await closeHostTerminals(id)
+          if (closed > 0) {
+            totalClosed += closed
+            disconnectedIds.push(id)
+          }
+        }
+
+        lastNotice =
+          totalClosed > 0
+            ? `Đã ngắt kết nối ${disconnectedIds.length} VPS (đã đóng ${totalClosed} phiên Terminal).`
+            : 'Các VPS đã chọn hiện không có phiên SSH nào đang mở.'
+        const snapshot = await syncUi()
+        return { snapshot, disconnectedIds, closedCount: totalClosed }
       })
 
       orca.panels.handle('vps.focusHostTerminal', async ({ id }) => {

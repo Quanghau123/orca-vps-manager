@@ -464,3 +464,98 @@ test('enriches terminals with VPS identity across reload and sends snippet to mu
 
   await worker2.deactivate()
 })
+
+test('connectBatch and disconnectBatch open/close multiple selected VPSs and isolate per-host failures', async () => {
+  let seq = 0
+  const closedIds: string[] = []
+  const liveTerminals = new Set<string>()
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws_1',
+        branch: 'main',
+        displayName: 'Project',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws_1',
+            kind: 'worktree',
+            name: 'Project',
+            path: 'C:\\proj',
+            branch: 'main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'terminal.list': () => ({
+        terminals: Array.from(liveTerminals).map((id) => ({ id, title: `SSH ${id}` })),
+        truncated: false
+      }),
+      'terminal.create': () => {
+        const id = `term_batch_${++seq}`
+        liveTerminals.add(id)
+        return { terminalId: id }
+      },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        closedIds.push(terminalId)
+        liveTerminals.delete(terminalId)
+        return { closed: true }
+      },
+      'terminal.focus': { focused: true }
+    }
+  })
+
+  const worker = await mountWorker(
+    { default: createWorker({ detectSshBinary: createFakeBinary }) },
+    { host }
+  )
+
+  const s1 = await worker.request('vps.saveHost', {
+    name: 'Prod 1',
+    group: 'Prod',
+    host: '10.0.1.1',
+    port: 22,
+    username: 'root',
+    authMethod: 'password',
+    password: 'pw1'
+  })
+  const id1 = s1.hosts[0].id
+  const s2 = await worker.request('vps.saveHost', {
+    name: 'Prod 2',
+    group: 'Prod',
+    host: '10.0.1.2',
+    port: 22,
+    username: 'root',
+    authMethod: 'password',
+    password: 'pw2'
+  })
+  const id2 = s2.hosts.find((h) => h.name === 'Prod 2')!.id
+  const s3 = await worker.request('vps.saveHost', {
+    name: 'Broken Host',
+    group: 'Prod',
+    host: '10.0.1.3',
+    port: 22,
+    username: 'root',
+    authMethod: 'none'
+  })
+  const id3 = s3.hosts.find((h) => h.name === 'Broken Host')!.id
+
+  const batchConn = await worker.request('vps.connectBatch', { ids: [id1, id2, id3] })
+  assert.deepEqual(batchConn.connectedIds, [id1, id2])
+  assert.equal(batchConn.failed.length, 1)
+  assert.equal(batchConn.failed[0].id, id3)
+  assert.equal(batchConn.snapshot.hosts.find((h) => h.id === id1)?.activeTerminalIds?.length, 1)
+  assert.equal(batchConn.snapshot.hosts.find((h) => h.id === id2)?.activeTerminalIds?.length, 1)
+
+  const batchDisc = await worker.request('vps.disconnectBatch', { ids: [id1, id2] })
+  assert.equal(batchDisc.closedCount, 2)
+  assert.deepEqual(batchDisc.disconnectedIds, [id1, id2])
+  assert.equal(closedIds.length, 2)
+  assert.deepEqual(batchDisc.snapshot.hosts.find((h) => h.id === id1)?.activeTerminalIds, [])
+  assert.deepEqual(batchDisc.snapshot.hosts.find((h) => h.id === id2)?.activeTerminalIds, [])
+
+  await worker.deactivate()
+})

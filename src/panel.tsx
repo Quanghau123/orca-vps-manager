@@ -48,7 +48,6 @@ import { buildCleanExportBundle } from './transfer'
 
 const ALL_FILTER = '__all__'
 const UNGROUPED_FILTER = '__ungrouped__'
-const AUTO_WORKSPACE = '__auto__'
 
 const snapshotAtom = atom<VpsSnapshot | null>(null)
 const activeTabAtom = atom('activeTab', 'vps')
@@ -59,6 +58,7 @@ const bannerNoticeAtom = atom<{ tone: 'success' | 'accent' | 'warning' | 'danger
 const vpsQueryAtom = atom('vpsQuery', '')
 const vpsGroupFilterAtom = atom('vpsGroupFilter', ALL_FILTER)
 const vpsTagFilterAtom = atom('vpsTagFilter', ALL_FILTER)
+const selectedVpsIdsAtom = atom<string[]>('selectedVpsIds', [])
 const confirmDeleteHostIdAtom = atom<string | null>(null)
 
 // Inline VPS form atoms
@@ -191,6 +191,28 @@ function clearTargetTerminals(): void {
 function applySnapshot(next: VpsSnapshot): void {
   set(snapshotAtom, next)
   syncSelectedTerminals(next)
+  const validHostIds = new Set(next.hosts.map((h) => h.id))
+  const currentSelected = read(selectedVpsIdsAtom).filter((id) => validHostIds.has(id))
+  set(selectedVpsIdsAtom, currentSelected)
+}
+
+function toggleVpsSelection(hostId: string, checked: boolean): void {
+  const current = read(selectedVpsIdsAtom)
+  const next = checked
+    ? Array.from(new Set([...current, hostId]))
+    : current.filter((id) => id !== hostId)
+  set(selectedVpsIdsAtom, next)
+}
+
+function toggleVpsGroupSelection(groupHostIds: readonly string[]): void {
+  const current = new Set(read(selectedVpsIdsAtom))
+  const allSelected = groupHostIds.length > 0 && groupHostIds.every((id) => current.has(id))
+  if (allSelected) {
+    for (const id of groupHostIds) current.delete(id)
+  } else {
+    for (const id of groupHostIds) current.add(id)
+  }
+  set(selectedVpsIdsAtom, Array.from(current))
 }
 
 function openCreateVpsForm(): void {
@@ -377,6 +399,40 @@ async function disconnectHost(item: VpsHostSummary): Promise<void> {
   }
 }
 
+async function connectBatch(ids: readonly string[]): Promise<void> {
+  if (read(busyAtom) || ids.length === 0) return
+  set(busyAtom, true)
+  try {
+    const res = await plugin.request('vps.connectBatch', { ids: [...ids] })
+    applySnapshot(res.snapshot)
+    setBanner(
+      res.failed.length > 0 ? 'warning' : 'success',
+      res.snapshot.lastNotice ?? `Đã mở kết nối SSH tới ${res.connectedIds.length} VPS.`
+    )
+  } catch (err) {
+    setBanner('danger', getErrorMessage(err))
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function disconnectBatch(ids: readonly string[]): Promise<void> {
+  if (read(busyAtom) || ids.length === 0) return
+  set(busyAtom, true)
+  try {
+    const res = await plugin.request('vps.disconnectBatch', { ids: [...ids] })
+    applySnapshot(res.snapshot)
+    setBanner(
+      res.closedCount > 0 ? 'accent' : 'warning',
+      res.snapshot.lastNotice ?? `Đã ngắt kết nối ${res.disconnectedIds.length} VPS.`
+    )
+  } catch (err) {
+    setBanner('danger', getErrorMessage(err))
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
 async function focusHostTerminal(item: VpsHostSummary): Promise<void> {
   if (read(busyAtom)) return
   set(busyAtom, true)
@@ -545,21 +601,6 @@ async function refreshSnapshot(): Promise<void> {
   set(busyAtom, true)
   try {
     const next = await plugin.request('vps.refreshTerminals')
-    applySnapshot(next)
-  } catch (err) {
-    setBanner('danger', getErrorMessage(err))
-  } finally {
-    set(busyAtom, false)
-  }
-}
-
-async function selectWorkspace(value: string): Promise<void> {
-  if (read(busyAtom)) return
-  set(busyAtom, true)
-  try {
-    const next = await plugin.request('vps.selectWorkspace', {
-      workspaceId: value === AUTO_WORKSPACE ? null : value
-    })
     applySnapshot(next)
   } catch (err) {
     setBanner('danger', getErrorMessage(err))
@@ -1265,24 +1306,6 @@ export default function Panel() {
               />
             </Row>
           </Row>
-
-          {snap.workspaces.length > 1 ? (
-            <Field label="Workspace mở Terminal SSH">
-              <Select
-                label="Workspace mở Terminal SSH"
-                labelHidden
-                value={snap.selectedWorkspaceId ?? AUTO_WORKSPACE}
-                options={[
-                  { value: AUTO_WORKSPACE, label: 'Tự động (theo Workspace đang mở)' },
-                  ...snap.workspaces.map((w) => ({
-                    value: w.id,
-                    label: w.focused ? `${w.name} (Đang mở)` : w.name
-                  }))
-                ]}
-                onChange={selectWorkspace}
-              />
-            </Field>
-          ) : null}
         </Stack>
       </Box>
 
@@ -1444,11 +1467,122 @@ export default function Panel() {
                 )
               ) : null}
 
+              {filteredHosts.length > 0
+                ? (() => {
+                    const selectedSet = new Set(read(selectedVpsIdsAtom))
+                    const selectedFilteredIds = filteredHosts
+                      .filter((h) => selectedSet.has(h.id))
+                      .map((h) => h.id)
+                    const selectedConnectedIds = snap.hosts
+                      .filter((h) => selectedSet.has(h.id) && (h.activeTerminalIds?.length ?? 0) > 0)
+                      .map((h) => h.id)
+                    const selectedCount = selectedSet.size
+                    const groupBuckets = new Map<string, { label: string; ids: string[] }>()
+                    for (const h of filteredHosts) {
+                      const rawGroup = h.group.trim()
+                      const key = rawGroup || UNGROUPED_FILTER
+                      const label = rawGroup || 'Chưa phân nhóm'
+                      const bucket = groupBuckets.get(key)
+                      if (bucket) {
+                        bucket.ids.push(h.id)
+                      } else {
+                        groupBuckets.set(key, { label, ids: [h.id] })
+                      }
+                    }
+                    const groupList = Array.from(groupBuckets.entries())
+
+                    return (
+                      <Box padding="sm" border radius="md" background="muted">
+                        <Stack gap="xs">
+                          <Row justify="between" align="center" wrap gap="xs">
+                            <Text size="xs" weight="semibold">
+                              {`Chọn nhiều VPS (${selectedFilteredIds.length}/${filteredHosts.length})`}
+                            </Text>
+                            <Row gap="xs" wrap>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                disabled={isBusy || selectedFilteredIds.length === filteredHosts.length}
+                                onPress={() =>
+                                  set(
+                                    selectedVpsIdsAtom,
+                                    Array.from(new Set([...selectedSet, ...filteredHosts.map((h) => h.id)]))
+                                  )
+                                }
+                              >
+                                Chọn tất cả
+                              </Button>
+                              {selectedCount > 0 ? (
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={isBusy}
+                                  onPress={() => set(selectedVpsIdsAtom, [])}
+                                >
+                                  Bỏ chọn
+                                </Button>
+                              ) : null}
+                            </Row>
+                          </Row>
+
+                          {groupList.length > 1 ? (
+                            <Row gap="xs" wrap align="center">
+                              <Text size="xs" muted>
+                                Theo nhóm:
+                              </Text>
+                              {groupList.map(([gKey, bucket]) => {
+                                const allInGroup = bucket.ids.every((id) => selectedSet.has(id))
+                                return (
+                                  <Button
+                                    key={gKey}
+                                    size="xs"
+                                    variant={allInGroup ? 'solid' : 'outline'}
+                                    tone={allInGroup ? 'accent' : 'neutral'}
+                                    disabled={isBusy}
+                                    onPress={() => toggleVpsGroupSelection(bucket.ids)}
+                                  >
+                                    {`${bucket.label} (${bucket.ids.length})`}
+                                  </Button>
+                                )
+                              })}
+                            </Row>
+                          ) : null}
+
+                          {selectedCount > 0 ? (
+                            <Row gap="xs" wrap align="center">
+                              <Button
+                                size="xs"
+                                tone="accent"
+                                icon="play"
+                                disabled={isBusy || !snap.ssh.available}
+                                onPress={() => connectBatch(Array.from(selectedSet))}
+                              >
+                                {`Kết nối đã chọn (${selectedCount})`}
+                              </Button>
+                              <Button
+                                size="xs"
+                                tone="danger"
+                                variant="outline"
+                                icon="stop"
+                                disabled={isBusy || selectedConnectedIds.length === 0}
+                                onPress={() => disconnectBatch(selectedConnectedIds)}
+                              >
+                                {`Ngắt đã chọn (${selectedConnectedIds.length})`}
+                              </Button>
+                            </Row>
+                          ) : null}
+                        </Stack>
+                      </Box>
+                    )
+                  })()
+                : null}
+
               {filteredHosts.map((item) => {
                 const authBadge = hostAuthBadge(item)
                 const confirmDelete = read(confirmDeleteHostIdAtom) === item.id
                 const activeIds = item.activeTerminalIds ?? []
                 const isConnected = activeIds.length > 0
+                const isSelected = read(selectedVpsIdsAtom).includes(item.id)
                 return (
                   <Card
                     key={item.id}
@@ -1456,7 +1590,13 @@ export default function Panel() {
                     description={`${item.username}@${item.host}:${item.port} · ${item.group || 'Chưa phân nhóm'}`}
                   >
                     <Stack gap="xs">
-                      <Row gap="xs" wrap>
+                      <Row gap="xs" wrap align="center">
+                        <Checkbox
+                          label={`Chọn ${item.name}`}
+                          checked={isSelected}
+                          disabled={isBusy}
+                          onChange={(checked) => toggleVpsSelection(item.id, checked)}
+                        />
                         {isConnected ? (
                           <Badge tone="success">
                             {activeIds.length > 1 ? `Đang mở (${activeIds.length} phiên)` : 'Đang kết nối'}

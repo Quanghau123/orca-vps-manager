@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "vps-manager",
   "name": "VPS Manager",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Quản lý danh sách VPS, lưu thông tin xác thực an toàn, kết nối SSH 1 chạm trong Terminal Orca, Snippets và Xuất/Nhập cấu hình sạch.",
   "author": {
     "name": "Quanghau123",

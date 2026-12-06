@@ -593,3 +593,65 @@ test('allows cherry-picking individual VPS and Snippets inside groups for both E
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('allows selecting a VPS group or subset of VPSs to connect and disconnect in batch', async () => {
+  const h1 = makeHostSummary(
+    { name: 'Prod A', group: 'Production', host: '10.0.1.1', port: 22, username: 'root', authMethod: 'password', password: 'p1' },
+    'h_1'
+  )
+  const h2 = makeHostSummary(
+    { name: 'Prod B', group: 'Production', host: '10.0.1.2', port: 22, username: 'root', authMethod: 'password', password: 'p2' },
+    'h_2'
+  )
+  const h3 = makeHostSummary(
+    { name: 'Dev A', group: 'Staging', host: '10.0.2.1', port: 22, username: 'ubuntu', authMethod: 'password', password: 'p3' },
+    'h_3'
+  )
+
+  let snap = baseSnapshot({ hosts: [h1, h2, h3] })
+  const connectPayloads: string[][] = []
+  const disconnectPayloads: string[][] = []
+
+  const host = mockHost({
+    requests: {
+      'vps.getSnapshot': () => snap,
+      'vps.connectBatch': ({ ids }) => {
+        connectPayloads.push(ids)
+        snap = baseSnapshot({
+          hosts: snap.hosts.map((h) =>
+            ids.includes(h.id) ? { ...h, activeTerminalIds: [`t_${h.id}`] } : h
+          ),
+          lastNotice: `Đã mở kết nối SSH tới ${ids.length} VPS đã chọn.`
+        })
+        return { snapshot: snap, connectedIds: ids, failed: [] }
+      },
+      'vps.disconnectBatch': ({ ids }) => {
+        disconnectPayloads.push(ids)
+        snap = baseSnapshot({
+          hosts: snap.hosts.map((h) =>
+            ids.includes(h.id) ? { ...h, activeTerminalIds: [] } : h
+          ),
+          lastNotice: `Đã ngắt kết nối ${ids.length} VPS.`
+        })
+        return { snapshot: snap, disconnectedIds: ids, closedCount: ids.length }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+
+  await view.press({ text: 'Production (2)' })
+  assert.notEqual(view.find({ text: 'Chọn nhiều VPS (2/3)' }), null)
+  await view.toggle({ label: 'Chọn Prod B' })
+  assert.notEqual(view.find({ text: 'Chọn nhiều VPS (1/3)' }), null)
+
+  await view.press({ text: 'Kết nối đã chọn (1)' })
+  assert.deepEqual(connectPayloads, [['h_1']])
+
+  await view.press({ text: 'Ngắt đã chọn (1)' })
+  assert.deepEqual(disconnectPayloads, [['h_1']])
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
