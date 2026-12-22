@@ -28,9 +28,19 @@ import {
   createOneTimeAskpassServer,
   createTempPrivateKeyFile,
   detectSshBinary,
+  runSshReadOnlyCommand,
   type AskpassServerHandle,
+  type SshExecParams,
+  type SshExecResult,
   type TempFileHandle
 } from './ssh'
+import {
+  DEFAULT_MCP_HOST,
+  DEFAULT_MCP_PATH,
+  DEFAULT_MCP_PORT,
+  startVpsMcpServer,
+  type VpsMcpServerHandle
+} from './mcp-server'
 import { applyImportMerge, parseAndPreviewImport } from './transfer'
 
 const STORAGE_HOSTS_KEY = 'vps.hosts.v1'
@@ -58,6 +68,16 @@ export type WorkerDeps = {
   existsSync?: (path: string) => boolean
   now?: () => number
   platform?: NodeJS.Platform
+  runSshCommand?: (params: SshExecParams) => Promise<SshExecResult>
+  mcpServer?:
+    | false
+    | {
+        enabled?: boolean
+        host?: string
+        port?: number
+        path?: string
+      }
+  onMcpServerReady?: (handle: VpsMcpServerHandle) => void
 }
 
 type DisposableHandle = { dispose: () => void | Promise<void> }
@@ -237,22 +257,26 @@ export function createWorker(deps: WorkerDeps = {}) {
   const tempKeyFactory = deps.tempKeyFactory ?? createTempPrivateKeyFile
   const checkExists = deps.existsSync ?? existsSync
   const now = deps.now ?? (() => Date.now())
+  const execSsh = deps.runSshCommand ?? ((params: SshExecParams) => runSshReadOnlyCommand(params))
 
   const activeHandles = new Set<DisposableHandle>()
 
-  const cleanup = (): void => {
-    for (const handle of activeHandles) {
-      try {
-        void handle.dispose()
-      } catch {
-        // Ignore cleanup failures during teardown.
-      }
-    }
+  const cleanup = async (): Promise<void> => {
+    const handles = Array.from(activeHandles)
     activeHandles.clear()
+    await Promise.all(
+      handles.map(async (handle) => {
+        try {
+          await handle.dispose()
+        } catch {
+          // Ignore cleanup failures during teardown.
+        }
+      })
+    )
   }
 
   return Object.assign(
-    function activate(orca: OrcaWorkerApi): void {
+    async function activate(orca: OrcaWorkerApi): Promise<void> {
       let lastNotice: string | null = null
       let sessionsHydrated = false
       const activeSessionsByHostId = new Map<string, { terminalId: string; workspaceId: string }[]>()
@@ -489,25 +513,10 @@ export function createWorker(deps: WorkerDeps = {}) {
         return { focusedWorkspaceId, effectiveWorkspaceId, workspaces, terminals }
       }
 
-      const buildSnapshot = async (): Promise<VpsSnapshot> => {
-        const ssh = detectSsh()
-        const [storedHosts, storedSnippets, selectedWorkspaceId] = await Promise.all([
-          readStoredHosts(orca),
-          readStoredSnippets(orca),
-          readSelectedWorkspaceId(orca)
-        ])
-
-        let secretsProtection: VpsSnapshot['secretsProtection'] = 'unknown'
-        try {
-          const prot = await orca.host.call('secrets.protection', undefined)
-          secretsProtection = prot.status
-        } catch {
-          secretsProtection = 'unknown'
-        }
-
-        const wsData = await resolveWorkspacesAndTerminals(selectedWorkspaceId, storedHosts)
-
-        const hosts: VpsHostSummary[] = await Promise.all(
+      const buildHostSummaries = async (
+        storedHosts: readonly StoredVpsHost[]
+      ): Promise<VpsHostSummary[]> => {
+        return Promise.all(
           sortVpsList(storedHosts).map(async (h) => {
             const [pw, pp, kt] = await Promise.all([
               orca.secrets.get(secretKey(h.id, 'password')),
@@ -545,6 +554,28 @@ export function createWorker(deps: WorkerDeps = {}) {
             }
           })
         )
+      }
+
+      const buildSnapshot = async (): Promise<VpsSnapshot> => {
+        const ssh = detectSsh()
+        const [storedHosts, storedSnippets, selectedWorkspaceId] = await Promise.all([
+          readStoredHosts(orca),
+          readStoredSnippets(orca),
+          readSelectedWorkspaceId(orca)
+        ])
+
+        let secretsProtection: VpsSnapshot['secretsProtection'] = 'unknown'
+        try {
+          const prot = await orca.host.call('secrets.protection', undefined)
+          secretsProtection = prot.status
+        } catch {
+          secretsProtection = 'unknown'
+        }
+
+        const [wsData, hosts] = await Promise.all([
+          resolveWorkspacesAndTerminals(selectedWorkspaceId, storedHosts),
+          buildHostSummaries(storedHosts)
+        ])
 
         const snippets: SnippetSummary[] = storedSnippets.map((s) => ({
           ...s,
@@ -1248,10 +1279,99 @@ export function createWorker(deps: WorkerDeps = {}) {
         }
       )
 
+      async function execRemoteOnHost(
+        host: StoredVpsHost,
+        remoteCommand: string,
+        timeoutMs: number
+      ): Promise<SshExecResult> {
+        const ssh = detectSsh()
+        if (!ssh.available || !ssh.path) {
+          throw hostError(
+            'unavailable',
+            `Chưa tìm thấy SSH CLI trên máy. Hãy cài đặt: ${ssh.installHints.primary.command}`
+          )
+        }
+
+        const { effectiveKeyPath: baseKeyPath, secretForAskpass, tempKeyTextToWrite } =
+          await resolveHostCredentials(host)
+        let effectiveKeyPath = baseKeyPath
+        let askpassScriptPath: string | null = null
+        const localHandles: DisposableHandle[] = []
+        const redactSecrets: string[] = []
+
+        try {
+          if (tempKeyTextToWrite) {
+            const tempKey = trackHandle(tempKeyFactory(tempKeyTextToWrite, platform, timeoutMs + 5_000))
+            localHandles.push(tempKey)
+            effectiveKeyPath = tempKey.path
+            redactSecrets.push(tempKey.path, tempKey.dirPath)
+          }
+          if (secretForAskpass && secretForAskpass.length > 0) {
+            redactSecrets.push(secretForAskpass)
+            const srv = trackHandle(await askpassFactory(secretForAskpass, timeoutMs + 5_000))
+            localHandles.push(srv)
+            redactSecrets.push(srv.token, srv.url)
+            const script = trackHandle(
+              askpassScriptFactory(srv.port, srv.token, platform, timeoutMs + 10_000)
+            )
+            localHandles.push(script)
+            askpassScriptPath = script.path
+            redactSecrets.push(script.path, script.dirPath)
+          }
+
+          return await execSsh({
+            sshBinaryPath: ssh.path,
+            host: host.host,
+            port: host.port,
+            username: host.username,
+            authMethod: host.authMethod,
+            keyPath: effectiveKeyPath,
+            askpassScriptPath,
+            remoteCommand,
+            timeoutMs,
+            redactSecrets
+          })
+        } finally {
+          await Promise.all(
+            localHandles.map(async (handle) => {
+              activeHandles.delete(handle)
+              try {
+                await handle.dispose()
+              } catch {
+                // Ignore disposal errors for ephemeral SSH helpers.
+              }
+            })
+          )
+        }
+      }
+
       orca.commands.register('refresh-status', async () => {
         const snapshot = await syncUi()
         return `VPS Manager: ${snapshot.hosts.length} VPS, ${snapshot.terminals.length} Terminal.`
       })
+
+      const mcpCfg = deps.mcpServer
+      if (mcpCfg !== false && mcpCfg?.enabled !== false) {
+        try {
+          const mcpHandle = trackHandle(
+            await startVpsMcpServer({
+              host: mcpCfg?.host ?? DEFAULT_MCP_HOST,
+              port: mcpCfg?.port ?? DEFAULT_MCP_PORT,
+              path: mcpCfg?.path ?? DEFAULT_MCP_PATH,
+              context: {
+                listHosts: async () => buildHostSummaries(await readStoredHosts(orca)),
+                getStoredHosts: async () => readStoredHosts(orca),
+                execRemoteOnHost
+              }
+            })
+          )
+          orca.log(`VPS Manager MCP server listening at ${mcpHandle.url}`)
+          deps.onMcpServerReady?.(mcpHandle)
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err)
+          orca.log(`VPS Manager MCP server could not start: ${reason}`)
+        }
+      }
 
       void syncUi()
     },
@@ -1262,6 +1382,6 @@ export function createWorker(deps: WorkerDeps = {}) {
 const defaultWorker = createWorker()
 export default defaultWorker
 
-export function deactivate(): void {
-  defaultWorker.cleanup()
+export async function deactivate(): Promise<void> {
+  await defaultWorker.cleanup()
 }

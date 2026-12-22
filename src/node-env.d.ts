@@ -15,6 +15,8 @@ declare const process: NodeJS.Process
 declare class Buffer extends Uint8Array {
   static from(input: string, encoding?: string): Buffer
   static from(input: Uint8Array): Buffer
+  static concat(list: readonly Uint8Array[], totalLength?: number): Buffer
+  static byteLength(input: string | Uint8Array, encoding?: string): number
   toString(encoding?: string): string
 }
 
@@ -49,6 +51,7 @@ declare module 'node:child_process' {
   export interface ExecFileOptions {
     encoding?: string
     timeout?: number
+    maxBuffer?: number
     windowsHide?: boolean
     env?: NodeJS.ProcessEnv
   }
@@ -58,7 +61,12 @@ declare module 'node:child_process' {
     windowsHide?: boolean
     input?: string
   }
-  export type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void
+  export type ExecFileError = Error & {
+    code?: number | string | null
+    killed?: boolean
+    signal?: string | null
+  }
+  export type ExecFileCallback = (error: ExecFileError | null, stdout: string, stderr: string) => void
   export function execFile(file: string, args: readonly string[], options: ExecFileOptions, callback: ExecFileCallback): void
   export function execFileSync(file: string, args: readonly string[], options?: ExecFileSyncOptions): string
 }
@@ -68,6 +76,11 @@ declare module 'node:http' {
     method?: string
     url?: string
     headers: Record<string, string | string[] | undefined>
+    on(event: 'data', listener: (chunk: Buffer | string) => void): this
+    on(event: 'end', listener: () => void): this
+    on(event: 'error', listener: (err: Error) => void): this
+    resume(): this
+    destroy(error?: Error): this
   }
   export interface ServerResponse {
     statusCode: number
@@ -82,8 +95,12 @@ declare module 'node:http' {
   export interface Server {
     listen(port: number, host: string, cb?: () => void): this
     close(cb?: (err?: Error) => void): this
+    closeIdleConnections?(): void
+    closeAllConnections?(): void
     address(): AddressInfo | string | null
     unref(): this
+    on(event: 'error', listener: (err: Error & { code?: string }) => void): this
+    off(event: 'error', listener: (err: Error & { code?: string }) => void): this
   }
   export function createServer(listener: (req: IncomingMessage, res: ServerResponse) => void): Server
 }

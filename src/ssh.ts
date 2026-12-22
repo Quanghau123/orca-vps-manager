@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync, type ExecFileCallback, type ExecFileOptions } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -48,6 +48,38 @@ export type DetectSshDeps = {
 export type TempKeyDeps = {
   applyWindowsAcl?: (keyPath: string, username: string) => void
   username?: string
+}
+
+export type SshExecParams = {
+  sshBinaryPath: string
+  host: string
+  port: number
+  username: string
+  authMethod: AuthMethod
+  keyPath?: string | null
+  askpassScriptPath?: string | null
+  remoteCommand: string
+  timeoutMs?: number
+  connectTimeoutSec?: number
+  maxOutputChars?: number
+  redactSecrets?: readonly string[]
+}
+
+export type SshExecResult = {
+  stdout: string
+  stderr: string
+  exitCode: number
+  timedOut: boolean
+  truncated: boolean
+}
+
+export type SshExecDeps = {
+  execFileFn?: (
+    file: string,
+    args: readonly string[],
+    options: ExecFileOptions,
+    callback: ExecFileCallback
+  ) => void
 }
 
 /**
@@ -359,12 +391,35 @@ export function createTempPrivateKeyFile(
   }
 }
 
-function quotePosix(value: string): string {
+export function quotePosix(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 function quotePowerShell(value: string): string {
   return `'${value.replace(/'/g, "''")}'`
+}
+
+const PRIVATE_KEY_BLOCK_PATTERN =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+
+/**
+ * Redacts ephemeral secrets, tokens, temp paths, and private key blocks from SSH output/errors.
+ * Formula: Replace PEM private key blocks first, then every non-empty literal secret token.
+ * Warning: Never logs or echoes unredacted credentials back to MCP clients or error strings.
+ */
+export function sanitizeSensitiveOutput(
+  text: string,
+  secretsToRedact: readonly string[] = []
+): string {
+  if (!text) return ''
+  let clean = text.replace(PRIVATE_KEY_BLOCK_PATTERN, '[REDACTED_PRIVATE_KEY]')
+  for (const secret of secretsToRedact) {
+    if (!secret || secret.length < 2) continue
+    if (clean.includes(secret)) {
+      clean = clean.split(secret).join('[REDACTED]')
+    }
+  }
+  return clean
 }
 
 /**
@@ -375,10 +430,10 @@ function quotePowerShell(value: string): string {
 export function buildSshArgs(params: Omit<SshLaunchParams, 'sshBinaryPath' | 'askpassScriptPath' | 'platform'>): string[] {
   const host = params.host.trim()
   const username = params.username.trim()
-  if (!host || SHELL_METACHAR_PATTERN.test(host)) {
+  if (!host || host.startsWith('-') || SHELL_METACHAR_PATTERN.test(host)) {
     throw new Error('Địa chỉ IP/Hostname không hợp lệ.')
   }
-  if (!username || SHELL_METACHAR_PATTERN.test(username)) {
+  if (!username || username.startsWith('-') || SHELL_METACHAR_PATTERN.test(username)) {
     throw new Error('Tên đăng nhập (Username) không hợp lệ.')
   }
   if (!Number.isInteger(params.port) || params.port < 1 || params.port > 65535) {
@@ -398,6 +453,135 @@ export function buildSshArgs(params: Omit<SshLaunchParams, 'sshBinaryPath' | 'as
 
   args.push(`${username}@${host}`)
   return args
+}
+
+/**
+ * Builds non-interactive SSH CLI arguments for executing one bounded remote command.
+ * Formula: Disable PTY (-T) and stdin (-n), enforce ConnectTimeout/keepalive, use BatchMode when no askpass.
+ * Warning: Places '--' before destination to prevent option injection; never sets BatchMode with SSH_ASKPASS.
+ */
+export function buildSshExecArgs(params: Omit<SshExecParams, 'sshBinaryPath' | 'timeoutMs' | 'maxOutputChars' | 'redactSecrets'>): string[] {
+  const host = params.host.trim()
+  const username = params.username.trim()
+  if (!host || host.startsWith('-') || SHELL_METACHAR_PATTERN.test(host)) {
+    throw new Error('Địa chỉ IP/Hostname không hợp lệ.')
+  }
+  if (!username || username.startsWith('-') || SHELL_METACHAR_PATTERN.test(username)) {
+    throw new Error('Tên đăng nhập (Username) không hợp lệ.')
+  }
+  if (!Number.isInteger(params.port) || params.port < 1 || params.port > 65535) {
+    throw new Error('Cổng (Port) phải nằm trong khoảng 1–65535.')
+  }
+  if (!params.remoteCommand || params.remoteCommand.includes('\0')) {
+    throw new Error('Lệnh SSH từ xa không hợp lệ.')
+  }
+
+  const connectTimeout = Math.max(3, Math.min(20, Math.floor(params.connectTimeoutSec ?? 10)))
+  const args: string[] = [
+    '-T',
+    '-n',
+    '-o',
+    'StrictHostKeyChecking=accept-new',
+    '-o',
+    `ConnectTimeout=${connectTimeout}`,
+    '-o',
+    'ServerAliveInterval=5',
+    '-o',
+    'ServerAliveCountMax=2',
+    '-p',
+    String(params.port)
+  ]
+
+  if (params.authMethod === 'key_file' || params.authMethod === 'key_text') {
+    const keyPath = params.keyPath?.trim()
+    if (!keyPath) {
+      throw new Error('Thiếu đường dẫn tệp SSH Key.')
+    }
+    args.push('-i', keyPath, '-o', 'IdentitiesOnly=yes')
+  } else if (params.authMethod === 'password') {
+    args.push('-o', 'PubkeyAuthentication=no', '-o', 'NumberOfPasswordPrompts=1')
+  }
+
+  if (!params.askpassScriptPath) {
+    args.push('-o', 'BatchMode=yes')
+  }
+
+  args.push('--', `${username}@${host}`, params.remoteCommand)
+  return args
+}
+
+const DEFAULT_EXEC_TIMEOUT_MS = 15_000
+const DEFAULT_MAX_OUTPUT_CHARS = 64_000
+const DEFAULT_MAX_BUFFER_BYTES = 1024 * 1024
+
+/**
+ * Executes a non-interactive read-only command over OpenSSH directly via execFile (no local shell).
+ * Formula: Spawn sshBinaryPath with bounded timeout/maxBuffer, optional SSH_ASKPASS env, and output redaction.
+ * Warning: Never throws on non-zero remote exit code; returns structured exitCode/timedOut/truncated metadata.
+ */
+export function runSshReadOnlyCommand(
+  params: SshExecParams,
+  deps: SshExecDeps = {}
+): Promise<SshExecResult> {
+  const args = buildSshExecArgs(params)
+  const timeoutMs = Math.max(3_000, Math.min(30_000, Math.floor(params.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS)))
+  const maxChars = Math.max(1_024, Math.floor(params.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS))
+  const runExec = deps.execFileFn ?? execFile
+  const env: NodeJS.ProcessEnv = { ...process.env }
+
+  if (params.askpassScriptPath) {
+    env.SSH_ASKPASS = params.askpassScriptPath
+    env.SSH_ASKPASS_REQUIRE = 'force'
+    env.DISPLAY = 'orca:0'
+  } else {
+    delete env.SSH_ASKPASS
+    delete env.SSH_ASKPASS_REQUIRE
+  }
+
+  const secretsToRedact = [
+    ...(params.redactSecrets ?? []),
+    ...(params.askpassScriptPath ? [params.askpassScriptPath] : [])
+  ]
+
+  return new Promise((resolve) => {
+    runExec(
+      params.sshBinaryPath,
+      args,
+      {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: DEFAULT_MAX_BUFFER_BYTES,
+        windowsHide: true,
+        env
+      },
+      (err, rawStdout, rawStderr) => {
+        let stdout = sanitizeSensitiveOutput(typeof rawStdout === 'string' ? rawStdout : '', secretsToRedact)
+        let stderr = sanitizeSensitiveOutput(typeof rawStderr === 'string' ? rawStderr : '', secretsToRedact)
+        let truncated = false
+
+        if (stdout.length > maxChars) {
+          stdout = stdout.slice(stdout.length - maxChars)
+          truncated = true
+        }
+        if (stderr.length > maxChars) {
+          stderr = stderr.slice(0, maxChars)
+          truncated = true
+        }
+
+        if (!err) {
+          resolve({ stdout, stderr, exitCode: 0, timedOut: false, truncated })
+          return
+        }
+
+        const timedOut = Boolean(err.killed || err.signal === 'SIGTERM' || err.code === 'ETIMEDOUT')
+        const exitCode = typeof err.code === 'number' ? err.code : timedOut ? 124 : 255
+        if (!stderr.trim()) {
+          stderr = sanitizeSensitiveOutput(err.message || 'SSH command failed.', secretsToRedact)
+        }
+        resolve({ stdout, stderr, exitCode, timedOut, truncated })
+      }
+    )
+  })
 }
 
 /**
