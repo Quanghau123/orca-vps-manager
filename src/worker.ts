@@ -29,6 +29,7 @@ import {
   createTempPrivateKeyFile,
   detectSshBinary,
   runSshReadOnlyCommand,
+  sanitizeSensitiveOutput,
   type AskpassServerHandle,
   type SshExecParams,
   type SshExecResult,
@@ -1292,15 +1293,30 @@ export function createWorker(deps: WorkerDeps = {}) {
           )
         }
 
+        const redactSecrets: string[] = []
+        if (host.keyPath) {
+          redactSecrets.push(host.keyPath)
+        }
+
         const { effectiveKeyPath: baseKeyPath, secretForAskpass, tempKeyTextToWrite } =
-          await resolveHostCredentials(host)
+          await resolveHostCredentials(host).catch((err: unknown) => {
+            const rawMsg = err instanceof Error ? err.message : String(err)
+            const code =
+              typeof err === 'object' && err !== null && 'code' in err
+                ? String((err as { code?: unknown }).code)
+                : 'invalid_params'
+            throw hostError(code, sanitizeSensitiveOutput(rawMsg, redactSecrets))
+          })
         let effectiveKeyPath = baseKeyPath
         let askpassScriptPath: string | null = null
         const localHandles: DisposableHandle[] = []
-        const redactSecrets: string[] = []
 
         try {
+          if (effectiveKeyPath) {
+            redactSecrets.push(effectiveKeyPath)
+          }
           if (tempKeyTextToWrite) {
+            redactSecrets.push(tempKeyTextToWrite, tempKeyTextToWrite.trim())
             const tempKey = trackHandle(tempKeyFactory(tempKeyTextToWrite, platform, timeoutMs + 5_000))
             localHandles.push(tempKey)
             effectiveKeyPath = tempKey.path

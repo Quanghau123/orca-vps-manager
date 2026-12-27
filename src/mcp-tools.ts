@@ -36,11 +36,17 @@ export type McpToolContext = {
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/
 const PATH_TRAVERSAL_PATTERN = /(?:^|\/)\.\.(?:\/|$)/
 const BLOCKED_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
-  /^\/etc\/(?:g?shadow|sudoers)(?:$|\/)/i,
+  /^\/etc\/(?:g?shadow-?|sudoers(?:\.d)?)(?:$|\/)/i,
+  /^\/etc\/ssl\/private(?:$|\/)/i,
   /(?:^|\/)\.ssh(?:\/|$)/i,
   /^\/proc\/[^/]+\/environ$/i,
   /(?:^|\/)(?:id_rsa|id_dsa|id_ecdsa|id_ed25519|id_ed25519_sk|id_ecdsa_sk)(?:\.[^/]+)?$/i,
-  /\.(?:pem|key|p12|pfx|ppk)$/i
+  /\.(?:pem|key|p12|pfx|ppk)$/i,
+  /(?:^|\/)\.env(?:\.[^/]+)?$/i,
+  /(?:^|\/)(?:\.netrc|\.pgpass|\.my\.cnf|\.git-credentials)$/i,
+  /(?:^|\/)\.aws\/credentials$/i,
+  /(?:^|\/)\.kube\/config$/i,
+  /(?:^|\/)\.docker\/config\.json$/i
 ]
 
 const DOCKER_CONTAINER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/
@@ -324,8 +330,18 @@ export function validateBoundedInt(
 }
 
 /**
+ * Collapses duplicate slashes and '.' segments in an absolute POSIX path.
+ * Formula: Split on '/', drop empty and '.' segments, and re-prefix leading '/'.
+ * Warning: Must run after rejecting '..' traversal so canonical checks cannot be bypassed.
+ */
+function normalizeAbsolutePosixPath(raw: string): string {
+  const segments = raw.split('/').filter((seg) => seg.length > 0 && seg !== '.')
+  return `/${segments.join('/')}`
+}
+
+/**
  * Validates an absolute POSIX log file path and blocks traversal or sensitive credential files.
- * Formula: Require leading '/', reject control chars and '..', and block shadow/sudoers/ssh-key paths.
+ * Formula: Require leading '/', reject control chars and '..', normalize slashes/'.', then block sensitive paths.
  * Warning: Always pair with quotePosix() and '--' before passing to remote commands.
  */
 export function validateRemoteLogPath(rawPath: unknown): string {
@@ -345,12 +361,16 @@ export function validateRemoteLogPath(rawPath: unknown): string {
   if (PATH_TRAVERSAL_PATTERN.test(value)) {
     throw new Error('Invalid parameter "path": path traversal ("..") is not allowed.')
   }
+  const normalized = normalizeAbsolutePosixPath(value)
+  if (normalized === '/') {
+    throw new Error('Invalid parameter "path": must point to a file, not "/".')
+  }
   for (const blocked of BLOCKED_SENSITIVE_PATH_PATTERNS) {
-    if (blocked.test(value)) {
+    if (blocked.test(normalized)) {
       throw new Error('Access denied: reading credential or private key files is not permitted.')
     }
   }
-  return value
+  return normalized
 }
 
 /**

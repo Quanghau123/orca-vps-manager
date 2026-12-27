@@ -213,6 +213,18 @@ async function handleRpcMessage(
         error: { code: -32602, message: 'Missing required parameter: name' }
       }
     }
+    if (
+      params.arguments !== undefined &&
+      (typeof params.arguments !== 'object' ||
+        params.arguments === null ||
+        Array.isArray(params.arguments))
+    ) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'Invalid parameter: arguments must be an object' }
+      }
+    }
     const result = await executeMcpTool(toolName, params.arguments, ctx)
     return { jsonrpc: '2.0', id, result }
   }

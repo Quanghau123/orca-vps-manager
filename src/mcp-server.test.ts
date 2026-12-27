@@ -58,17 +58,30 @@ async function rpcPost(
 test('MCP validators and command builders block injection, traversal, and credential paths', () => {
   assert.equal(validateRemoteLogPath('/var/log/nginx/error.log'), '/var/log/nginx/error.log')
   assert.equal(validateRemoteLogPath('/home/deploy/my app/error.log'), '/home/deploy/my app/error.log')
+  assert.equal(validateRemoteLogPath('/var/log//nginx/./error.log'), '/var/log/nginx/error.log')
 
-  // Reject relative paths, traversal, control characters, and sensitive files.
+  // Reject relative paths, root path, traversal, control characters, and sensitive files (including slash/dot bypasses).
   assert.throws(() => validateRemoteLogPath('var/log/syslog'), /absolute POSIX path/)
+  assert.throws(() => validateRemoteLogPath('/'), /not "\/"/)
   assert.throws(() => validateRemoteLogPath('/var/log/../../etc/passwd'), /traversal/)
   assert.throws(() => validateRemoteLogPath('/var/log/app.log\nrm -rf /'), /control characters/)
   assert.throws(() => validateRemoteLogPath('/etc/shadow'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('//etc//shadow'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/./etc/./shadow-'), /Access denied/)
   assert.throws(() => validateRemoteLogPath('/etc/sudoers'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/etc/sudoers.d/deploy'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/etc/ssl/private/server.crt'), /Access denied/)
   assert.throws(() => validateRemoteLogPath('/root/.ssh/id_ed25519'), /Access denied/)
   assert.throws(() => validateRemoteLogPath('/opt/certs/server.pem'), /Access denied/)
   assert.throws(() => validateRemoteLogPath('/opt/certs/tls.key'), /Access denied/)
   assert.throws(() => validateRemoteLogPath('/proc/1/environ'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('//proc/self//environ'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/srv/app/.env'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/srv/app/.env.production'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/home/deploy/.aws/credentials'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/home/deploy/.kube/config'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/home/deploy/.docker/config.json'), /Access denied/)
+  assert.throws(() => validateRemoteLogPath('/home/deploy/.pgpass'), /Access denied/)
 
   // Reject shell injection in container, since, service, and pattern inputs.
   assert.equal(validateDockerContainer('api-worker_1.prod'), 'api-worker_1.prod')
@@ -279,6 +292,16 @@ test('Streamable HTTP MCP server handles protocol lifecycle, batching, and Host/
 
     const badJson = await rpcPost(handle.url, '{not-json')
     assert.equal(badJson.status, 400)
+
+    // Non-object tools/call arguments must fail with JSON-RPC -32602 Invalid Params.
+    const badArgs = await rpcPost(handle.url, {
+      jsonrpc: '2.0',
+      id: 'bad-args',
+      method: 'tools/call',
+      params: { name: 'vps_list', arguments: ['not-an-object'] }
+    })
+    assert.equal(badArgs.status, 200)
+    assert.equal((badArgs.json as { error?: { code: number } }).error?.code, -32602)
 
     const hugeBody = await rpcPost(handle.url, 'x'.repeat(270 * 1024))
     assert.equal(hugeBody.status, 413)
@@ -567,6 +590,56 @@ test('Worker integrates MCP server reading live storage/secrets, executing all 5
   assert.match(svcResult.content[0].text, /Active: inactive \(dead\)/)
   assert.match(svcResult.content[0].text, /\[journalctl\]/)
   assert.match(svcResult.content[0].text, /stopped cleanly/)
+
+  // key_file calls must include host.keyPath in redactSecrets so local paths never leak via stderr.
+  const keyFileCall = executedCalls.find((c) => c.keyPath === 'C:\\keys\\prod.pem')
+  assert.ok(keyFileCall)
+  assert.equal(keyFileCall.redactSecrets?.includes('C:\\keys\\prod.pem'), true)
+
+  // Missing key_file error returned to MCP must also redact the local keyPath.
+  let keyFilePresent = true
+  const missingKeyHost = mockHost()
+  let missingKeyMcp: VpsMcpServerHandle | undefined
+  const missingKeyWorkerEntry = createWorker({
+    platform: 'win32',
+    now: () => 3000,
+    detectSshBinary: createFakeBinary,
+    existsSync: (p) => keyFilePresent && p === 'C:\\secret-dir\\admin_ed25519',
+    mcpServer: { port: 0 },
+    onMcpServerReady: (h) => {
+      missingKeyMcp = h
+    }
+  })
+  const missingKeyWorker = await mountWorker(
+    { default: missingKeyWorkerEntry, deactivate: missingKeyWorkerEntry.cleanup },
+    { host: missingKeyHost }
+  )
+  try {
+    await missingKeyWorker.request('vps.saveHost', {
+      name: 'Vanished Key Host',
+      host: '10.0.4.40',
+      port: 22,
+      username: 'ops',
+      authMethod: 'key_file',
+      keyPath: 'C:\\secret-dir\\admin_ed25519'
+    })
+    keyFilePresent = false
+    assert.ok(missingKeyMcp)
+    const missingKeyRes = await rpcPost(missingKeyMcp.url, {
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'vps_tail_log', arguments: { vps: 'Vanished Key Host', path: '/var/log/syslog' } }
+    })
+    const missingKeyText = (
+      missingKeyRes.json as { result: { content: { text: string }[]; isError?: boolean } }
+    ).result
+    assert.equal(missingKeyText.isError, true)
+    assert.equal(missingKeyText.content[0].text.includes('C:\\secret-dir\\admin_ed25519'), false)
+    assert.match(missingKeyText.content[0].text, /\[REDACTED\]/)
+  } finally {
+    await missingKeyWorker.deactivate()
+  }
 
   // Service not found (exitCode=4) returns isError=true.
   const ghostSvc = await rpcPost(url, {
